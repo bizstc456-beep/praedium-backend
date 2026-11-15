@@ -3171,20 +3171,42 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
 
     if (event.type === 'invoice.payment_succeeded') {
       const invoice = event.data.object;
-      await supabase
-        .from('customers')
-        .update({ subscription_status: 'active' })
-        .eq('stripe_customer_id', invoice.customer);
+      // Supabase/PostgREST treats .eq(col, null) as "col IS NULL", not as
+      // a literal (never-matching) comparison -- so if invoice.customer
+      // were ever missing, this would silently flip EVERY customer row
+      // that doesn't have a stripe_customer_id yet (i.e. every signup who
+      // has never been through checkout) to subscription_status: 'active',
+      // letting them straight past the /subscribe gate with no card on
+      // file. Stripe always sets `customer` on a real invoice, but a
+      // malformed/sample event must never be allowed to mass-update rows.
+      if (invoice.customer) {
+        await supabase
+          .from('customers')
+          .update({ subscription_status: 'active' })
+          .eq('stripe_customer_id', invoice.customer);
+      } else {
+        console.error('invoice.payment_succeeded: missing invoice.customer, skipping update to avoid matching every NULL stripe_customer_id row', invoice.id);
+      }
     }
 
     if (event.type === 'invoice.payment_failed') {
       const invoice = event.data.object;
-      const { data: customerRow } = await supabase
-        .from('customers')
-        .update({ subscription_status: 'past_due' })
-        .eq('stripe_customer_id', invoice.customer)
-        .select('user_id, email, phone, name')
-        .single();
+      // Same guard as invoice.payment_succeeded above -- never let a
+      // missing invoice.customer turn into an .eq(col, null) update, which
+      // PostgREST/Supabase matches against every row where the column IS
+      // NULL rather than matching nothing.
+      let customerRow = null;
+      if (invoice.customer) {
+        const { data } = await supabase
+          .from('customers')
+          .update({ subscription_status: 'past_due' })
+          .eq('stripe_customer_id', invoice.customer)
+          .select('user_id, email, phone, name')
+          .single();
+        customerRow = data;
+      } else {
+        console.error('invoice.payment_failed: missing invoice.customer, skipping update', invoice.id);
+      }
 
       const amount = ((invoice.amount_due || 0) / 100).toFixed(2);
 
@@ -3249,10 +3271,17 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
         if (matchedTierKey) updates.plan_tier = matchedTierKey;
       }
 
-      await supabase
-        .from('customers')
-        .update(updates)
-        .eq('stripe_subscription_id', subscription.id);
+      // Same guard again -- an .eq(col, null) would match every customer
+      // row with no stripe_subscription_id yet (every never-subscribed
+      // signup) instead of matching nothing.
+      if (subscription.id) {
+        await supabase
+          .from('customers')
+          .update(updates)
+          .eq('stripe_subscription_id', subscription.id);
+      } else {
+        console.error('customer.subscription.updated/deleted: missing subscription.id, skipping update');
+      }
     }
     res.json({ received: true });
   } catch (error) {
