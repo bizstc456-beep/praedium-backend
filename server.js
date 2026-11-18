@@ -3147,23 +3147,35 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
       if (userId && session.mode === 'subscription') {
         const planTier = (session.metadata && session.metadata.plan_tier) || DEFAULT_PLAN_TIER;
 
-        // The checkout session itself doesn't carry the trial end date --
-        // fetch the subscription Stripe just created to get it, so the
-        // trial-ending-reminder cron below knows when to fire without
-        // needing its own webhook subscription (checkout.session.completed,
-        // invoice.payment_succeeded/failed, and customer.subscription.
-        // updated/deleted are the only events this app asks Stripe for).
+        // The checkout session itself doesn't carry the trial end date or
+        // the actual billed price -- fetch the subscription Stripe just
+        // created to get both, so the trial-ending-reminder cron below
+        // knows when to fire, and the confirmation email below can quote
+        // the real price straight from Stripe instead of a hardcoded
+        // number that could drift out of sync with PLAN_TIERS (no
+        // separate webhook subscription needed either way:
+        // checkout.session.completed, invoice.payment_succeeded/failed,
+        // and customer.subscription.updated/deleted are the only events
+        // this app asks Stripe for).
         let stripeTrialEnd = null;
+        let monthlyPriceDisplay = null;
         try {
           const subscription = await stripe.subscriptions.retrieve(session.subscription);
           stripeTrialEnd = subscription.trial_end
             ? new Date(subscription.trial_end * 1000).toISOString()
             : null;
+          const price = subscription.items?.data?.[0]?.price;
+          if (price?.unit_amount != null) {
+            monthlyPriceDisplay = (price.unit_amount / 100).toLocaleString('en-US', {
+              style: 'currency',
+              currency: (price.currency || 'usd').toUpperCase(),
+            });
+          }
         } catch (subErr) {
           console.error('checkout.session.completed: failed to fetch subscription for trial_end', subErr.message);
         }
 
-        await supabase
+        const { data: updatedCustomer } = await supabase
           .from('customers')
           .update({
             stripe_customer_id: session.customer,
@@ -3173,7 +3185,33 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
             stripe_trial_end: stripeTrialEnd,
             trial_ending_reminder_sent: false,
           })
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .select('email, name, preferred_language')
+          .single();
+
+        // Best-effort, same pattern as the trial-ending/deletion emails --
+        // a failure here must never fail the webhook ack back to Stripe
+        // (which would just cause Stripe to retry the whole event).
+        if (updatedCustomer?.email) {
+          try {
+            const frontendUrl = (process.env.FRONTEND_URL || 'https://app.praedium.pro').split(',')[0].trim().replace(/\/$/, '');
+            const firstName = (updatedCustomer.name || '').split(' ')[0] || '';
+            const planLabel = PLAN_TIERS[planTier] ? PLAN_TIERS[planTier].label : planTier;
+            const trialEndDate = stripeTrialEnd
+              ? new Date(stripeTrialEnd).toLocaleDateString(updatedCustomer.preferred_language === 'fr' ? 'fr-CA' : 'en-US', { month: 'long', day: 'numeric', year: 'numeric' })
+              : (updatedCustomer.preferred_language === 'fr' ? 'la fin de votre essai' : 'the end of your trial');
+            const { subject, html } = buildSubscriptionConfirmedEmail(updatedCustomer.preferred_language, {
+              firstName,
+              planLabel,
+              trialEndDate,
+              monthlyPriceDisplay: monthlyPriceDisplay || '',
+              dashboardUrl: frontendUrl,
+            });
+            await sendEmail(updatedCustomer.email, subject, html);
+          } catch (emailErr) {
+            console.error('Failed to send subscription-confirmed email', emailErr);
+          }
+        }
       } else {
         console.error('checkout.session.completed missing user_id metadata or not a subscription', session.id);
       }
@@ -3546,6 +3584,116 @@ function buildTrialEndingEmail(language, daysLeft, planLabel, monthlyPrice) {
       </div>
     `
   };
+}
+
+// Subscription-confirmed email: fires once from the checkout.session.
+// completed webhook, right after Stripe hands back a real subscription.
+// Visually this matches the branded Supabase auth emails (confirm-signup,
+// tenant invite, password reset) rather than the plainer sans-serif
+// deletion/trial-ending emails above -- same dark header/footer bands,
+// gold gradient CTA button and logo lockup, since this is the first thing
+// a brand-new paying... well, not-yet-paying-for-30-days landlord sees
+// after checkout, and it should look like the rest of the product.
+const EMAIL_LOGO_URL = 'https://app.praedium.pro/praedium-logo-email-v2.png';
+const EMAIL_FONT = "'Public Sans',Helvetica,Arial,sans-serif";
+
+function buildSubscriptionConfirmedEmail(language, { firstName, planLabel, trialEndDate, monthlyPriceDisplay, dashboardUrl }) {
+  const isFr = language === 'fr';
+  const greetingName = firstName || (isFr ? 'bonjour' : 'there');
+
+  const subject = isFr
+    ? `Votre abonnement ${planLabel} est confirme - Praedium`
+    : `Your ${planLabel} subscription is confirmed - Praedium`;
+
+  const eyebrow = isFr ? 'Abonnement confirme' : 'Subscription confirmed';
+  const heading = isFr ? `Bienvenue, ${greetingName}!` : `You're all set, ${greetingName}!`;
+  const body = isFr
+    ? `Votre forfait <strong>${planLabel}</strong> est maintenant actif. Votre premier mois est gratuit &mdash; aucuns frais avant le <strong>${trialEndDate}</strong>, puis ${monthlyPriceDisplay}/mois par la suite. Annulez a tout moment avant cette date depuis la page Facturation pour ne rien payer.`
+    : `Your <strong>${planLabel}</strong> plan is now active. Your first month is free &mdash; nothing is charged until <strong>${trialEndDate}</strong>, then ${monthlyPriceDisplay}/month after that. Cancel anytime before then from the Billing page and you won't be charged.`;
+  const ctaLabel = isFr ? 'Aller a mon tableau de bord' : 'Go to my dashboard';
+  const footerNote = isFr
+    ? 'Vous pouvez gerer ou annuler votre abonnement a tout moment depuis la page Facturation de votre compte.'
+    : 'You can manage or cancel your subscription anytime from your account\'s Billing page.';
+
+  const html = `
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f7f2e4;">
+  <tr>
+    <td align="center" style="background-color:#070707;padding:30px 16px;">
+      <img src="${EMAIL_LOGO_URL}" width="128" height="128" alt="Praedium" style="display:block;">
+    </td>
+  </tr>
+</table>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f7f2e4;">
+  <tr>
+    <td align="center" style="padding:0 16px 0 16px;">
+      <table role="presentation" width="480" cellpadding="0" cellspacing="0" style="max-width:480px;width:100%;">
+        <tr>
+          <td style="padding:40px 40px 0 40px;" align="center">
+            <div style="display:inline-block;padding:5px 14px;border-radius:999px;background-color:#f6ead0;font-family:${EMAIL_FONT};font-size:11px;font-weight:700;letter-spacing:1.3px;color:#9c6b1d;text-transform:uppercase;">
+              ${eyebrow}
+            </div>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:16px 40px 0 40px;text-align:center;">
+            <h1 style="margin:0;font-family:${EMAIL_FONT};font-size:25px;line-height:1.3;color:#231c12;font-weight:800;">
+              ${heading}
+            </h1>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:14px 40px 0 40px;text-align:center;">
+            <p style="margin:0;font-family:${EMAIL_FONT};font-size:15px;line-height:1.6;color:#70644c;">
+              ${body}
+            </p>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:26px 40px 0 40px;" align="center">
+            <table role="presentation" cellpadding="0" cellspacing="0">
+              <tr>
+                <td style="border-radius:11px;background-color:#ad7a2b;background-image:linear-gradient(135deg,#e8bb54 0%,#ad7a2b 100%);border-bottom:3px solid #7a5415;">
+                  <a href="${dashboardUrl}" target="_blank" style="display:inline-block;padding:15px 38px;font-family:${EMAIL_FONT};font-size:15px;font-weight:700;color:#2b1c08;text-decoration:none;border-radius:11px;letter-spacing:0.2px;">
+                    ${ctaLabel}
+                  </a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:22px 40px 28px 40px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f6ead0;border-radius:10px;">
+              <tr>
+                <td style="padding:16px 20px;font-family:${EMAIL_FONT};font-size:13px;line-height:1.6;color:#6b4e13;">
+                  ${footerNote}
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr><td style="padding-top:34px;line-height:1px;font-size:1px;">&nbsp;</td></tr>
+      </table>
+    </td>
+  </tr>
+</table>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+  <tr>
+    <td align="center" style="background-color:#070707;padding:26px 40px 30px 40px;">
+      <p style="margin:0;font-family:${EMAIL_FONT};font-size:12px;line-height:1.6;color:#8a795c;text-align:center;">
+        ${isFr ? 'Des questions? Repondez simplement a ce courriel.' : 'Questions? Just reply to this email.'}
+      </p>
+      <p style="margin:10px 0 0 0;font-family:${EMAIL_FONT};font-size:11.5px;color:#5e5240;text-align:center;">
+        Praedium &middot; Quebec &middot; praedium.pro
+      </p>
+    </td>
+  </tr>
+</table>
+`;
+
+  return { subject, html };
 }
 
 function generateReceipt(tenantName, amount, paymentDate, paymentMethod) {
