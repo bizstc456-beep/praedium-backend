@@ -435,7 +435,17 @@ app.post('/api/auth/register', async (req, res) => {
           name,
           phone,
           status: 'active',
-          plan_tier: DEFAULT_PLAN_TIER
+          plan_tier: DEFAULT_PLAN_TIER,
+          // Explicit, never left to the column's own default. The
+          // customers.subscription_status column was found to have a
+          // DEFAULT of 'active' set directly in the Supabase schema --
+          // meaning every signup was getting has_subscription: true before
+          // ever touching Stripe, no webhook involved. The default has been
+          // dropped at the DB level too, but setting this explicitly here
+          // means a new signup can never silently start "subscribed" again,
+          // even if that column default gets reintroduced by accident down
+          // the line (a future migration, a Supabase UI edit, etc).
+          subscription_status: null
         }
       ])
       .select();
