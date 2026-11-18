@@ -136,6 +136,23 @@ const supabase = createClient(
 // Stripe (Payments)
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
+// Stripe API version "2025-03-31" ("Basil") and later removed
+// current_period_end/current_period_start from the top-level Subscription
+// object -- they now live on each subscription item instead
+// (subscription.items.data[0].current_period_end). We don't pin an
+// apiVersion above, so this account runs whatever version is set as the
+// Stripe Dashboard default, which can be Basil or newer. Reading the item's
+// value first (falling back to the subscription's own field for safety)
+// works on either version instead of silently storing null.
+// https://docs.stripe.com/changelog/basil/2025-03-31/migrate-to-subscription-item-current-period-start-and-end-attributes
+function getSubscriptionPeriodEnd(subscription) {
+  return (
+    subscription?.items?.data?.[0]?.current_period_end ??
+    subscription?.current_period_end ??
+    null
+  );
+}
+
 // Subscription tiers and the unit-cap math live in lib/planLogic.js so they
 // can be unit-tested without a database, Stripe, or Twilio -- see
 // __tests__/planLogic.test.js. Never redefine these here; edit that file.
@@ -2980,13 +2997,15 @@ app.post('/api/billing/change-plan', requireAuth, async (req, res) => {
       cancel_at_period_end: false,
     });
 
+    const changePlanPeriodEnd = getSubscriptionPeriodEnd(updated);
+
     await supabase
       .from('customers')
       .update({
         plan_tier: tierKey,
         cancel_at_period_end: false,
-        current_period_end: updated.current_period_end
-          ? new Date(updated.current_period_end * 1000).toISOString()
+        current_period_end: changePlanPeriodEnd
+          ? new Date(changePlanPeriodEnd * 1000).toISOString()
           : null,
       })
       .eq('user_id', userId);
@@ -3021,8 +3040,9 @@ app.post('/api/billing/cancel', requireAuth, async (req, res) => {
       cancel_at_period_end: true,
     });
 
-    const periodEnd = updated.current_period_end
-      ? new Date(updated.current_period_end * 1000).toISOString()
+    const cancelPeriodEnd = getSubscriptionPeriodEnd(updated);
+    const periodEnd = cancelPeriodEnd
+      ? new Date(cancelPeriodEnd * 1000).toISOString()
       : null;
 
     const { error: cancelUpdateError } = await supabase
@@ -3297,8 +3317,8 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
       const updates = {
         subscription_status: event.type === 'customer.subscription.deleted' ? 'canceled' : subscription.status,
         cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
-        current_period_end: subscription.current_period_end
-          ? new Date(subscription.current_period_end * 1000).toISOString()
+        current_period_end: getSubscriptionPeriodEnd(subscription)
+          ? new Date(getSubscriptionPeriodEnd(subscription) * 1000).toISOString()
           : null,
         // Keep the trial-ending-reminder cron's view of the trial end date
         // current too -- Stripe can shift it (e.g. a manual trial
