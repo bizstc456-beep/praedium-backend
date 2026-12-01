@@ -408,6 +408,54 @@ async function requireTenantAuth(req, res, next) {
 // ============================================
 
 // Register new landlord
+// ---------- Referral program rules ----------
+// A landlord who signs up with someone's code gets a longer trial than the
+// standard one ("give a month, get a month"), and the referrer earns one free
+// month per referred landlord who pays, up to REFERRAL_MAX_FREE_MONTHS.
+const STANDARD_TRIAL_DAYS = 30;
+const REFERRAL_TRIAL_DAYS = 60;
+const REFERRAL_MAX_FREE_MONTHS = 12;
+
+// The longer trial only applies to a referred account's FIRST checkout --
+// someone who cancels and re-subscribes later gets the standard trial,
+// same as everyone else.
+function getTrialDaysForCustomer(customer) {
+  if (customer && customer.referred_by && !customer.stripe_subscription_id) {
+    return REFERRAL_TRIAL_DAYS;
+  }
+  return STANDARD_TRIAL_DAYS;
+}
+
+// Common consumer mailbox providers: two strangers can easily share one of
+// these, so a matching domain says nothing about who owns the account.
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'hotmail.com', 'hotmail.ca', 'outlook.com',
+  'live.com', 'live.ca', 'msn.com', 'yahoo.com', 'yahoo.ca', 'icloud.com',
+  'me.com', 'mac.com', 'aol.com', 'proton.me', 'protonmail.com',
+  'videotron.ca', 'bell.net', 'sympatico.ca', 'rogers.com', 'shaw.ca',
+  'telus.net', 'cogeco.ca', 'gmx.com'
+]);
+
+// Collapses the usual ways one person makes "different" addresses for the
+// same inbox: case, +tags (felix+2@...) and, for Gmail, dots in the name.
+function normalizeEmail(email) {
+  const [rawLocal = '', rawDomain = ''] = String(email || '').trim().toLowerCase().split('@');
+  let local = rawLocal.split('+')[0];
+  let domain = rawDomain === 'googlemail.com' ? 'gmail.com' : rawDomain;
+  if (domain === 'gmail.com') local = local.replace(/\./g, '');
+  return { local, domain, full: `${local}@${domain}` };
+}
+
+// True when a referral looks like the same person (or the same company)
+// on both sides: the same inbox, or the same private company domain.
+function isLikelySelfReferral(newEmail, referrerEmail) {
+  if (!newEmail || !referrerEmail) return false;
+  const a = normalizeEmail(newEmail);
+  const b = normalizeEmail(referrerEmail);
+  if (a.full === b.full) return true;
+  return a.domain === b.domain && !PUBLIC_EMAIL_DOMAINS.has(a.domain);
+}
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { email, password, name, phone, referred_by_code } = req.body;
@@ -429,13 +477,19 @@ app.post('/api/auth/register', async (req, res) => {
     if (cleanedReferralCode) {
       const { data: referrer } = await supabase
         .from('customers')
-        .select('referral_code')
+        .select('referral_code, email')
         .eq('referral_code', cleanedReferralCode)
         .maybeSingle();
       if (!referrer?.referral_code) {
         return res.status(400).json({
           error: 'That referral code was not found. Check it or leave the field empty.',
           code: 'invalid_referral_code'
+        });
+      }
+      if (isLikelySelfReferral(email, referrer.email)) {
+        return res.status(400).json({
+          error: 'This referral code belongs to you or your company, so it can\'t be used for this account. Leave the field empty to continue.',
+          code: 'self_referral'
         });
       }
       referredBy = referrer.referral_code;
@@ -2896,7 +2950,7 @@ app.get('/api/billing/plan/:user_id', requireAuth, async (req, res) => {
 
     const { data: customer } = await supabase
       .from('customers')
-      .select('plan_tier, subscription_status, cancel_at_period_end, current_period_end, trial_ends_at')
+      .select('plan_tier, subscription_status, cancel_at_period_end, current_period_end, trial_ends_at, referred_by, stripe_subscription_id')
       .eq('user_id', user_id)
       .single();
 
@@ -2920,7 +2974,10 @@ app.get('/api/billing/plan/:user_id', requireAuth, async (req, res) => {
       has_subscription: hasSubscription,
       cancel_at_period_end: customer ? Boolean(customer.cancel_at_period_end) : false,
       current_period_end: customer ? customer.current_period_end : null,
-      trial_ends_at: customer ? customer.trial_ends_at : null
+      trial_ends_at: customer ? customer.trial_ends_at : null,
+      // 60 for a referred landlord's first checkout, otherwise 30 -- the
+      // plan-picker and billing pages show whichever this says.
+      trial_days: getTrialDaysForCustomer(customer)
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -2988,6 +3045,21 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
 
     const frontendUrl = (process.env.FRONTEND_URL || 'https://app.praedium.pro').split(',')[0].trim().replace(/\/$/, '');
 
+    // A referred landlord's first checkout gets the longer trial. If this
+    // lookup fails for any reason, fall back to the standard trial rather
+    // than blocking checkout over it.
+    let trialDays = STANDARD_TRIAL_DAYS;
+    try {
+      const { data: checkoutCustomer } = await supabase
+        .from('customers')
+        .select('referred_by, stripe_subscription_id')
+        .eq('user_id', userId)
+        .maybeSingle();
+      trialDays = getTrialDaysForCustomer(checkoutCustomer);
+    } catch (lookupErr) {
+      console.error('Trial length lookup failed, using the standard trial:', lookupErr.message);
+    }
+
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       payment_method_types: ['card'],
@@ -2999,7 +3071,7 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
         },
       ],
       subscription_data: {
-        trial_period_days: 30,
+        trial_period_days: trialDays,
         metadata: { user_id: userId, plan_tier: tierKey },
       },
       metadata: { user_id: userId, plan_tier: tierKey },
@@ -3324,40 +3396,78 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
           .from('customers')
           .update({ subscription_status: 'active' })
           .eq('stripe_customer_id', invoice.customer)
-          .select('user_id, referred_by, referral_reward_given')
+          .select('user_id, referred_by, referral_reward_given, referral_reward_status')
           .single();
 
-        // Referral reward: fires once, the first time a referred customer's
-        // invoice actually succeeds (there is no invoice at all during the
-        // 30-day trial, so the first one here is the real first paid month).
-        // Gated on referral_reward_given rather than "is this invoice #1"
-        // so a Stripe retry of this webhook can never pay out twice.
-        if (paidCustomer?.referred_by && !paidCustomer.referral_reward_given) {
+        // Referral reward: decided once, the first time a referred
+        // customer actually pays money. amount_paid > 0 matters: Stripe can
+        // report the $0 invoice created at the start of a trial as paid,
+        // and that must never count as the friend's first paid month.
+        // Gated on referral_reward_status so a Stripe retry of this webhook
+        // can never pay out twice; the idempotency key below covers a retry
+        // that lands between the credit and the database update.
+        const alreadyDecided = paidCustomer?.referral_reward_given || paidCustomer?.referral_reward_status;
+        if (paidCustomer?.referred_by && !alreadyDecided && invoice.amount_paid > 0) {
           try {
             const { data: referrer } = await supabase
               .from('customers')
-              .select('user_id, stripe_customer_id, stripe_subscription_id')
+              .select('user_id, stripe_customer_id, stripe_subscription_id, referral_code')
               .eq('referral_code', paidCustomer.referred_by)
               .single();
 
+            let outcome = 'skipped_no_subscription';
+
             if (referrer?.stripe_customer_id && referrer?.stripe_subscription_id) {
-              const referrerSub = await stripe.subscriptions.retrieve(referrer.stripe_subscription_id);
-              const referrerPrice = referrerSub.items?.data?.[0]?.price;
-              if (referrerPrice?.unit_amount != null) {
-                // A negative balance transaction is a credit -- it comes off
-                // the referrer's next invoice automatically, no coupon or
-                // separate payout needed.
-                await stripe.customers.createBalanceTransaction(referrer.stripe_customer_id, {
-                  amount: -referrerPrice.unit_amount,
-                  currency: referrerPrice.currency,
-                  description: `Referral reward: one free month for referring a new Praedium customer`,
-                });
+              // Cap: at most REFERRAL_MAX_FREE_MONTHS free months per referrer.
+              const { count: creditedSoFar } = await supabase
+                .from('customers')
+                .select('user_id', { count: 'exact', head: true })
+                .eq('referred_by', referrer.referral_code)
+                .eq('referral_reward_given', true);
+
+              // Same card on both accounts = almost certainly one person
+              // with two accounts. Compared by Stripe's card fingerprint,
+              // which is identical for the same physical card.
+              const cardFingerprints = async (customerId) => {
+                const list = await stripe.paymentMethods.list({ customer: customerId, type: 'card', limit: 20 });
+                return new Set(list.data.map(pm => pm.card && pm.card.fingerprint).filter(Boolean));
+              };
+              const [friendCards, referrerCards] = await Promise.all([
+                cardFingerprints(invoice.customer),
+                cardFingerprints(referrer.stripe_customer_id),
+              ]);
+              const sharesCard = [...friendCards].some(fp => referrerCards.has(fp));
+
+              if ((creditedSoFar || 0) >= REFERRAL_MAX_FREE_MONTHS) {
+                outcome = 'capped';
+              } else if (sharesCard) {
+                outcome = 'blocked_same_card';
+              } else {
+                const referrerSub = await stripe.subscriptions.retrieve(referrer.stripe_subscription_id);
+                const referrerPrice = referrerSub.items?.data?.[0]?.price;
+                if (referrerPrice?.unit_amount != null) {
+                  // A negative balance transaction is a credit -- it comes
+                  // off the referrer's next invoice automatically.
+                  await stripe.customers.createBalanceTransaction(
+                    referrer.stripe_customer_id,
+                    {
+                      amount: -referrerPrice.unit_amount,
+                      currency: referrerPrice.currency,
+                      description: 'Referral reward: one free month for referring a new Praedium customer',
+                    },
+                    { idempotencyKey: `referral-reward-${invoice.customer}` }
+                  );
+                  outcome = 'credited';
+                }
               }
             }
 
             await supabase
               .from('customers')
-              .update({ referral_reward_given: true })
+              .update({
+                referral_reward_given: outcome === 'credited',
+                referral_reward_status: outcome
+              })
               .eq('stripe_customer_id', invoice.customer);
           } catch (referralErr) {
             // Never let a referral-reward hiccup fail the webhook ack back
@@ -3697,7 +3807,7 @@ function buildTrialEndingEmail(language, daysLeft, planLabel, monthlyPrice) {
       html: `
         <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
           <h2>Votre essai gratuit se termine bientot</h2>
-          <p>Votre essai de 30 jours du forfait <strong>${planLabel}</strong> se termine dans ${daysLeft} jour${daysLeft > 1 ? 's' : ''}.</p>
+          <p>Votre essai gratuit du forfait <strong>${planLabel}</strong> se termine dans ${daysLeft} jour${daysLeft > 1 ? 's' : ''}.</p>
           <p>Aucune action n'est requise pour continuer -- votre carte sera automatiquement facturee${priceLine}/mois a la fin de l'essai.</p>
           <p>Si vous souhaitez annuler avant la facturation, vous pouvez le faire a tout moment depuis la page Facturation de votre compte.</p>
           <p style="color:#666; font-size: 13px;">Si vous avez des questions, repondez simplement a ce courriel.</p>
@@ -3711,7 +3821,7 @@ function buildTrialEndingEmail(language, daysLeft, planLabel, monthlyPrice) {
     html: `
       <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
         <h2>Your free trial is ending soon</h2>
-        <p>Your 30-day trial of the <strong>${planLabel}</strong> plan ends in ${daysLeft} day${daysLeft > 1 ? 's' : ''}.</p>
+        <p>Your free trial of the <strong>${planLabel}</strong> plan ends in ${daysLeft} day${daysLeft > 1 ? 's' : ''}.</p>
         <p>No action is needed to continue -- your card will be automatically charged${priceLine} once the trial ends.</p>
         <p>If you'd like to cancel before being charged, you can do that anytime from your account's Billing page.</p>
         <p style="color:#666; font-size: 13px;">If you have questions, just reply to this email.</p>

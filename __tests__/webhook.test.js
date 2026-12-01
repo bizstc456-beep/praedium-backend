@@ -6,6 +6,9 @@ jest.mock('stripe', () => {
   const mockStripeClient = {
     checkout: { sessions: { create: jest.fn() } },
     webhooks: { constructEvent: jest.fn() },
+    paymentMethods: { list: jest.fn() },
+    subscriptions: { retrieve: jest.fn() },
+    customers: { createBalanceTransaction: jest.fn() },
   };
   return jest.fn(() => mockStripeClient);
 });
@@ -36,7 +39,7 @@ const twilioMock = twilio();
 
 function makeQueryResult(result) {
   const builder = {};
-  ['select', 'update', 'insert', 'delete', 'eq', 'order', 'limit'].forEach((method) => {
+  ['select', 'update', 'insert', 'delete', 'eq', 'order', 'limit', 'not', 'lte', 'gte'].forEach((method) => {
     builder[method] = jest.fn(() => builder);
   });
   builder.single = jest.fn(() => Promise.resolve(result));
@@ -191,6 +194,76 @@ describe('POST /api/webhooks/stripe', () => {
       expect(twilioMock.messages.create).not.toHaveBeenCalled();
 
       process.env.OWNER_PHONE_NUMBER = originalNumber;
+    });
+  });
+
+  describe('referral reward on invoice.payment_succeeded', () => {
+    // customers table calls, in order: 1) mark paid customer active,
+    // 2) look up the referrer, 3) count credited referrals, 4) save the outcome.
+    function mockReferralFlow({ paid, referrer, creditedSoFar = 0 }) {
+      const builders = [];
+      supabaseMock.from.mockImplementation(() => {
+        const n = builders.length;
+        let result = { data: null, error: null };
+        if (n === 0) result = { data: paid, error: null };
+        if (n === 1) result = { data: referrer, error: null };
+        if (n === 2) result = { data: null, count: creditedSoFar, error: null };
+        const b = makeQueryResult(result);
+        builders.push(b);
+        return b;
+      });
+      return builders;
+    }
+    const paidFriend = { user_id: 'friend', referred_by: 'REF1', referral_reward_given: false, referral_reward_status: null };
+    const referrer = { user_id: 'ref', stripe_customer_id: 'cus_ref', stripe_subscription_id: 'sub_ref', referral_code: 'REF1' };
+    const invoice = (amount) => ({ id: 'evt_r', type: 'invoice.payment_succeeded', data: { object: { id: 'in_r', customer: 'cus_friend', amount_paid: amount } } });
+
+    beforeEach(() => {
+      stripeMock.subscriptions.retrieve.mockResolvedValue({ items: { data: [{ price: { unit_amount: 14900, currency: 'cad' } }] } });
+      stripeMock.customers.createBalanceTransaction.mockResolvedValue({ id: 'cbtxn_1' });
+    });
+    afterEach(() => { supabaseMock.from.mockReset(); });
+
+    test('credits the referrer one month of their plan when the friend pays real money', async () => {
+      stripeMock.paymentMethods.list.mockImplementation(({ customer }) => Promise.resolve({ data: [{ card: { fingerprint: customer === 'cus_ref' ? 'fp_ref' : 'fp_friend' } }] }));
+      const builders = mockReferralFlow({ paid: paidFriend, referrer });
+      const res = await sendWebhookEvent(invoice(14900));
+      expect(res.status).toBe(200);
+      expect(stripeMock.customers.createBalanceTransaction).toHaveBeenCalledWith(
+        'cus_ref',
+        expect.objectContaining({ amount: -14900, currency: 'cad' }),
+        { idempotencyKey: 'referral-reward-cus_friend' }
+      );
+      expect(builders[3].update).toHaveBeenCalledWith({ referral_reward_given: true, referral_reward_status: 'credited' });
+    });
+
+    test('ignores the $0 invoice at the start of a trial', async () => {
+      mockReferralFlow({ paid: paidFriend, referrer });
+      await sendWebhookEvent(invoice(0));
+      expect(stripeMock.customers.createBalanceTransaction).not.toHaveBeenCalled();
+      expect(supabaseMock.from).toHaveBeenCalledTimes(1);
+    });
+
+    test('does not credit when both accounts paid with the same card', async () => {
+      stripeMock.paymentMethods.list.mockResolvedValue({ data: [{ card: { fingerprint: 'fp_same' } }] });
+      const builders = mockReferralFlow({ paid: paidFriend, referrer });
+      await sendWebhookEvent(invoice(14900));
+      expect(stripeMock.customers.createBalanceTransaction).not.toHaveBeenCalled();
+      expect(builders[3].update).toHaveBeenCalledWith({ referral_reward_given: false, referral_reward_status: 'blocked_same_card' });
+    });
+
+    test('stops crediting once the referrer has 12 free months', async () => {
+      stripeMock.paymentMethods.list.mockImplementation(({ customer }) => Promise.resolve({ data: [{ card: { fingerprint: customer } }] }));
+      const builders = mockReferralFlow({ paid: paidFriend, referrer, creditedSoFar: 12 });
+      await sendWebhookEvent(invoice(14900));
+      expect(stripeMock.customers.createBalanceTransaction).not.toHaveBeenCalled();
+      expect(builders[3].update).toHaveBeenCalledWith({ referral_reward_given: false, referral_reward_status: 'capped' });
+    });
+
+    test('never decides the same referral twice', async () => {
+      mockReferralFlow({ paid: { ...paidFriend, referral_reward_status: 'credited', referral_reward_given: true }, referrer });
+      await sendWebhookEvent(invoice(14900));
+      expect(stripeMock.customers.createBalanceTransaction).not.toHaveBeenCalled();
     });
   });
 });

@@ -134,4 +134,48 @@ describe('POST /api/create-checkout-session', () => {
     expect(res.status).toBe(500);
     expect(res.body.error).toBe('Stripe is down');
   });
+
+  describe('trial length', () => {
+    function mockCustomerRow(row) {
+      const builder = {};
+      ['select', 'eq'].forEach((m) => { builder[m] = jest.fn(() => builder); });
+      builder.maybeSingle = jest.fn(() => Promise.resolve({ data: row, error: null }));
+      supabaseMock.from.mockReturnValue(builder);
+    }
+
+    beforeEach(() => {
+      supabaseMock.auth.getUser.mockResolvedValue({
+        data: { user: { id: 'user_123', email: 'landlord@example.com' } },
+        error: null,
+      });
+      stripeMock.checkout.sessions.create.mockResolvedValue({ id: 'cs_1', url: 'https://checkout.stripe.com/x' });
+    });
+
+    afterEach(() => { supabaseMock.from.mockReset(); });
+
+    test('a referred landlord on their first checkout gets a 60-day trial', async () => {
+      mockCustomerRow({ referred_by: 'ABC123', stripe_subscription_id: null });
+      const res = await request(app).post('/api/create-checkout-session').set('Authorization', 'Bearer t').send({ tier: 'growth' });
+      expect(res.status).toBe(200);
+      expect(stripeMock.checkout.sessions.create).toHaveBeenCalledWith(
+        expect.objectContaining({ subscription_data: expect.objectContaining({ trial_period_days: 60 }) })
+      );
+    });
+
+    test('a landlord with no referral gets the standard 30-day trial', async () => {
+      mockCustomerRow({ referred_by: null, stripe_subscription_id: null });
+      await request(app).post('/api/create-checkout-session').set('Authorization', 'Bearer t').send({ tier: 'growth' });
+      expect(stripeMock.checkout.sessions.create).toHaveBeenCalledWith(
+        expect.objectContaining({ subscription_data: expect.objectContaining({ trial_period_days: 30 }) })
+      );
+    });
+
+    test('a referred landlord re-subscribing after a past subscription gets the standard trial', async () => {
+      mockCustomerRow({ referred_by: 'ABC123', stripe_subscription_id: 'sub_old' });
+      await request(app).post('/api/create-checkout-session').set('Authorization', 'Bearer t').send({ tier: 'growth' });
+      expect(stripeMock.checkout.sessions.create).toHaveBeenCalledWith(
+        expect.objectContaining({ subscription_data: expect.objectContaining({ trial_period_days: 30 }) })
+      );
+    });
+  });
 });
