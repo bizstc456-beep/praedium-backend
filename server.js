@@ -416,18 +416,29 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    // A referral code just typed by a brand-new signup can't be a self-
-    // referral (this account doesn't exist yet), but it can be a typo or a
-    // made-up string -- validate it against a real customer and silently
-    // drop it rather than failing the whole signup over a bad referral code.
+    // Optional referral code, typed into the signup form (or pre-filled
+    // from a ?ref= link). It can't be a self-referral -- this account
+    // doesn't exist yet -- but it can be a typo. Since the person can see
+    // and edit the field, reject an unknown code with a clear error so they
+    // can fix it or clear it, rather than silently dropping it and leaving
+    // them thinking it was applied.
     let referredBy = null;
-    if (referred_by_code && typeof referred_by_code === 'string') {
+    const cleanedReferralCode = typeof referred_by_code === 'string'
+      ? referred_by_code.trim().toUpperCase()
+      : '';
+    if (cleanedReferralCode) {
       const { data: referrer } = await supabase
         .from('customers')
         .select('referral_code')
-        .eq('referral_code', referred_by_code.trim().toUpperCase())
+        .eq('referral_code', cleanedReferralCode)
         .maybeSingle();
-      referredBy = referrer?.referral_code || null;
+      if (!referrer?.referral_code) {
+        return res.status(400).json({
+          error: 'That referral code was not found. Check it or leave the field empty.',
+          code: 'invalid_referral_code'
+        });
+      }
+      referredBy = referrer.referral_code;
     }
 
     // emailRedirectTo sends them straight to the mandatory plan-selection
