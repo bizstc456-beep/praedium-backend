@@ -410,10 +410,24 @@ async function requireTenantAuth(req, res, next) {
 // Register new landlord
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { email, password, name, phone } = req.body;
+    const { email, password, name, phone, referred_by_code } = req.body;
 
     if (!email || !password || !name) {
       return res.status(400).json({ error: 'Missing required fields' });
+    }
+
+    // A referral code just typed by a brand-new signup can't be a self-
+    // referral (this account doesn't exist yet), but it can be a typo or a
+    // made-up string -- validate it against a real customer and silently
+    // drop it rather than failing the whole signup over a bad referral code.
+    let referredBy = null;
+    if (referred_by_code && typeof referred_by_code === 'string') {
+      const { data: referrer } = await supabase
+        .from('customers')
+        .select('referral_code')
+        .eq('referral_code', referred_by_code.trim().toUpperCase())
+        .maybeSingle();
+      referredBy = referrer?.referral_code || null;
     }
 
     // emailRedirectTo sends them straight to the mandatory plan-selection
@@ -453,6 +467,12 @@ app.post('/api/auth/register', async (req, res) => {
           phone,
           status: 'active',
           plan_tier: DEFAULT_PLAN_TIER,
+          // Every account gets a shareable code from day one, not just
+          // customers who turn out to refer someone -- generated here
+          // rather than left to a DB default so it's guaranteed unique
+          // against the same collision space Postgres would use anyway.
+          referral_code: crypto.randomBytes(5).toString('hex').toUpperCase(),
+          referred_by: referredBy,
           // Explicit, never left to the column's own default. The
           // customers.subscription_status column was found to have a
           // DEFAULT of 'active' set directly in the Supabase schema --
@@ -2896,6 +2916,47 @@ app.get('/api/billing/plan/:user_id', requireAuth, async (req, res) => {
   }
 });
 
+// A landlord's own referral code, shareable link, and how many signups it
+// has brought in -- referred_count is everyone who registered with this
+// code, rewarded_count is the subset whose first paid invoice has actually
+// triggered the reward (see invoice.payment_succeeded below).
+app.get('/api/referral/me', requireAuth, async (req, res) => {
+  try {
+    const { data: customer, error } = await supabase
+      .from('customers')
+      .select('referral_code')
+      .eq('user_id', req.user.id)
+      .single();
+
+    if (error || !customer?.referral_code) {
+      return res.status(404).json({ error: 'No referral code on this account yet' });
+    }
+
+    const { count: referredCount } = await supabase
+      .from('customers')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('referred_by', customer.referral_code);
+
+    const { count: rewardedCount } = await supabase
+      .from('customers')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('referred_by', customer.referral_code)
+      .eq('referral_reward_given', true);
+
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://app.praedium.pro').split(',')[0].trim().replace(/\/$/, '');
+
+    res.json({
+      success: true,
+      referral_code: customer.referral_code,
+      referral_link: `${frontendUrl}/register?ref=${customer.referral_code}`,
+      referred_count: referredCount || 0,
+      rewarded_count: rewardedCount || 0
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
   try {
     // Identity comes from the verified session, never the request body --
@@ -3248,10 +3309,52 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
       // file. Stripe always sets `customer` on a real invoice, but a
       // malformed/sample event must never be allowed to mass-update rows.
       if (invoice.customer) {
-        await supabase
+        const { data: paidCustomer } = await supabase
           .from('customers')
           .update({ subscription_status: 'active' })
-          .eq('stripe_customer_id', invoice.customer);
+          .eq('stripe_customer_id', invoice.customer)
+          .select('user_id, referred_by, referral_reward_given')
+          .single();
+
+        // Referral reward: fires once, the first time a referred customer's
+        // invoice actually succeeds (there is no invoice at all during the
+        // 30-day trial, so the first one here is the real first paid month).
+        // Gated on referral_reward_given rather than "is this invoice #1"
+        // so a Stripe retry of this webhook can never pay out twice.
+        if (paidCustomer?.referred_by && !paidCustomer.referral_reward_given) {
+          try {
+            const { data: referrer } = await supabase
+              .from('customers')
+              .select('user_id, stripe_customer_id, stripe_subscription_id')
+              .eq('referral_code', paidCustomer.referred_by)
+              .single();
+
+            if (referrer?.stripe_customer_id && referrer?.stripe_subscription_id) {
+              const referrerSub = await stripe.subscriptions.retrieve(referrer.stripe_subscription_id);
+              const referrerPrice = referrerSub.items?.data?.[0]?.price;
+              if (referrerPrice?.unit_amount != null) {
+                // A negative balance transaction is a credit -- it comes off
+                // the referrer's next invoice automatically, no coupon or
+                // separate payout needed.
+                await stripe.customers.createBalanceTransaction(referrer.stripe_customer_id, {
+                  amount: -referrerPrice.unit_amount,
+                  currency: referrerPrice.currency,
+                  description: `Referral reward: one free month for referring a new Praedium customer`,
+                });
+              }
+            }
+
+            await supabase
+              .from('customers')
+              .update({ referral_reward_given: true })
+              .eq('stripe_customer_id', invoice.customer);
+          } catch (referralErr) {
+            // Never let a referral-reward hiccup fail the webhook ack back
+            // to Stripe -- that would just make Stripe retry the whole
+            // event, including the subscription_status update above.
+            console.error('Referral reward failed for invoice', invoice.id, referralErr);
+          }
+        }
       } else {
         console.error('invoice.payment_succeeded: missing invoice.customer, skipping update to avoid matching every NULL stripe_customer_id row', invoice.id);
       }
