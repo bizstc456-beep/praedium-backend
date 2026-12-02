@@ -832,12 +832,25 @@ function toNullableDate(value) {
 }
 
 // Add a tenant (a unit + its lease) to a property you own
+// Rent due day (1-31) from the request: a valid whole number, or null.
+function toRentDueDay(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null;
+}
+
+// Day of the month from a "YYYY-MM-DD" lease date, or null.
+function dayFromDateString(value) {
+  const match = /^\d{4}-\d{2}-(\d{2})/.exec(String(value || ''));
+  return match ? Number(match[1]) : null;
+}
+
 app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => {
   try {
     const {
       property_id, name, email, phone, unit_label, rent_amount, lease_start_date, lease_end_date,
       lowest_rent_disclosed_amount, lowest_rent_disclosure_note,
-      is_month_to_month, planned_rent_change_date,
+      is_month_to_month, planned_rent_change_date, rent_due_day,
     } = req.body;
 
     if (!property_id || !name || !phone) {
@@ -874,6 +887,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
           lowest_rent_disclosure_note: lowest_rent_disclosure_note || null,
           is_month_to_month: !!is_month_to_month,
           planned_rent_change_date: toNullableDate(planned_rent_change_date),
+          rent_due_day: toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date),
           created_at: new Date()
         }
       ])
@@ -944,7 +958,7 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
     const {
       name, email, phone, unit_label, rent_amount, lease_start_date, lease_end_date,
       lowest_rent_disclosed_amount, lowest_rent_disclosure_note,
-      is_month_to_month, planned_rent_change_date,
+      is_month_to_month, planned_rent_change_date, rent_due_day,
     } = req.body;
     const updates = {
       name,
@@ -959,6 +973,9 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
       is_month_to_month: !!is_month_to_month,
       planned_rent_change_date: toNullableDate(planned_rent_change_date),
     };
+    if (rent_due_day !== undefined) {
+      updates.rent_due_day = toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date);
+    }
 
     const { data, error } = await supabase
       .from('tenants')
@@ -3954,8 +3971,8 @@ function generateReceipt(tenantName, amount, paymentDate, paymentMethod) {
 // ============================================
 // AUTOMATED RENT REMINDERS
 // ============================================
-// Runs once a day. A tenant's rent due day is inferred from the day-of-month
-// of their lease_start_date (clamped to the current month's length -- a
+// Runs once a day. A tenant's rent due day is their rent_due_day, or failing
+// that the day-of-month of their lease_start_date (clamped to the current month's length -- a
 // lease that started on the 31st falls back to the 28th/30th in short
 // months). Sends a reminder 3 days before rent is due and a late notice 2
 // days after, but only when no 'paid' payment has been recorded yet this
@@ -3974,8 +3991,8 @@ async function sendDueRentReminders() {
   try {
     const { data: tenants, error } = await supabase
       .from('tenants')
-      .select('id, name, phone, rent_amount, lease_start_date, property_id')
-      .not('lease_start_date', 'is', null)
+      .select('id, name, phone, rent_amount, lease_start_date, rent_due_day, property_id')
+      .or('rent_due_day.not.is.null,lease_start_date.not.is.null')
       .not('phone', 'is', null);
     if (error) {
       console.error('Rent reminder fetch failed:', error.message);
@@ -3993,11 +4010,11 @@ async function sendDueRentReminders() {
     for (const tenant of tenants || []) {
       if (!tenant.rent_amount) continue;
 
-      // Read the day straight from "YYYY-MM-DD" instead of new Date(...),
-      // which is midnight UTC and can land on the previous day depending
-      // on the server's time zone.
-      const dayMatch = /^\d{4}-\d{2}-(\d{2})/.exec(String(tenant.lease_start_date));
-      const dueDay = dayMatch ? Number(dayMatch[1]) : new Date(tenant.lease_start_date).getDate();
+      // The tenant's own rent due day; if it was never set, the day their
+      // lease started (read from "YYYY-MM-DD" directly, since new Date(...)
+      // is midnight UTC and can land on the previous day).
+      const dueDay = toRentDueDay(tenant.rent_due_day) ?? dayFromDateString(tenant.lease_start_date);
+      if (!dueDay) continue;
       const thisMonthDueDate = new Date(year, month, clampDueDay(dueDay, year, month));
       const diffDays = Math.round((todayDateOnly - thisMonthDueDate) / 86400000);
 
