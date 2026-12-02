@@ -3993,7 +3993,11 @@ async function sendDueRentReminders() {
     for (const tenant of tenants || []) {
       if (!tenant.rent_amount) continue;
 
-      const dueDay = new Date(tenant.lease_start_date).getDate();
+      // Read the day straight from "YYYY-MM-DD" instead of new Date(...),
+      // which is midnight UTC and can land on the previous day depending
+      // on the server's time zone.
+      const dayMatch = /^\d{4}-\d{2}-(\d{2})/.exec(String(tenant.lease_start_date));
+      const dueDay = dayMatch ? Number(dayMatch[1]) : new Date(tenant.lease_start_date).getDate();
       const thisMonthDueDate = new Date(year, month, clampDueDay(dueDay, year, month));
       const diffDays = Math.round((todayDateOnly - thisMonthDueDate) / 86400000);
 
