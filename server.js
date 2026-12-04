@@ -46,6 +46,7 @@ const { createClient } = require('@supabase/supabase-js');
 const Stripe = require('stripe');
 const twilio = require('twilio');
 const { Resend } = require('resend');
+const { receiptNumberFor, formatCentsCAD, generateReceipt, buildRentReceiptEmail } = require('./lib/receipts');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -1085,7 +1086,7 @@ app.get('/api/tenants/:property_id', requireAuth, requireActiveBilling, async (r
 // Mark a payment as paid for a tenant you manage
 app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (req, res) => {
   try {
-    const { tenant_id, amount, payment_date, payment_method } = req.body;
+    const { tenant_id, amount, payment_date, payment_method, send_receipt } = req.body;
 
     if (!tenant_id || !amount) {
       return res.status(400).json({ error: 'tenant_id and amount are required' });
@@ -1093,7 +1094,7 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
 
     const { data: tenantData, error: tenantError } = await supabase
       .from('tenants')
-      .select('name, phone, property_id')
+      .select('name, phone, email, unit_label, preferred_language, property_id')
       .eq('id', tenant_id)
       .single();
     if (tenantError || !tenantData) {
@@ -1102,7 +1103,7 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
 
     const { data: property, error: propertyError } = await supabase
       .from('properties')
-      .select('user_id')
+      .select('user_id, address')
       .eq('id', tenantData.property_id)
       .single();
     if (propertyError || !property) {
@@ -1132,28 +1133,45 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
       return res.status(400).json({ error: paymentError.message });
     }
 
+    const tenantLang = tenantData.preferred_language === 'fr' ? 'fr' : 'en';
+
     // A payment is already recorded at this point -- a failed confirmation
     // text is logged but shouldn't make the request look like it failed.
+    // amount is in cents, so the text gets the formatted dollar amount.
     let message = null;
     try {
-      message = await generatePaymentConfirmationMessage(tenantData.name, amount);
+      message = await generatePaymentConfirmationMessage(tenantData.name, formatCentsCAD(amount, tenantLang), tenantLang);
       await sendSMS(tenantData.phone, message, property.user_id);
     } catch (smsError) {
       console.error('Payment confirmation SMS failed:', smsError);
     }
 
-    const receipt = generateReceipt(
-      tenantData.name,
-      amount,
-      payment_date,
-      payment_method
-    );
+    const landlordName = await getLandlordDisplayName(property.user_id);
+    const receipt = generateReceipt(paymentData[0], {
+      tenantName: tenantData.name,
+      landlordName,
+      address: property.address,
+      unitLabel: tenantData.unit_label,
+    });
+
+    // Receipt by email: on by default, skipped when the landlord unticks it
+    // or the tenant has no email. Best-effort, like the SMS.
+    let receiptEmailed = false;
+    if (send_receipt !== false && tenantData.email) {
+      try {
+        const { subject, html } = buildRentReceiptEmail(tenantLang, receipt);
+        const sent = await sendEmail(tenantData.email, subject, html);
+        receiptEmailed = !!sent;
+      } catch (emailError) {
+        console.error('Payment receipt email failed:', emailError);
+      }
+    }
 
     res.json({
       success: true,
       payment: paymentData[0],
       message,
-      receipt
+      receipt: { ...receipt, emailed_to: receiptEmailed ? tenantData.email : null }
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1528,7 +1546,7 @@ app.get('/api/reports/:user_id', requireAuth, requireActiveBilling, async (req, 
 
     const { data: tenants } = await supabase
       .from('tenants')
-      .select('id, property_id')
+      .select('id, property_id, name, unit_label')
       .in('property_id', propertyIds.length ? propertyIds : ['00000000-0000-0000-0000-000000000000']);
 
     const tenantToProperty = {};
@@ -1584,9 +1602,44 @@ app.get('/api/reports/:user_id', requireAuth, requireActiveBilling, async (req, 
     const totalIncome = payments.reduce((sum, p) => sum + (p.amount || 0), 0);
     const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
 
+    // Line items for the CSV export and the tax-season summary.
+    const addressById = {};
+    properties.forEach(p => { addressById[p.id] = p.address; });
+    const tenantById = {};
+    (tenants || []).forEach(t => { tenantById[t.id] = t; });
+    const transactions = [
+      ...payments.map(p => ({
+        type: 'income',
+        date: String(p.payment_date || p.created_at || '').slice(0, 10),
+        property_id: tenantToProperty[p.tenant_id] || null,
+        address: addressById[tenantToProperty[p.tenant_id]] || null,
+        tenant_name: tenantById[p.tenant_id] ? tenantById[p.tenant_id].name : null,
+        unit_label: tenantById[p.tenant_id] ? tenantById[p.tenant_id].unit_label : null,
+        method: p.payment_method || null,
+        category: null,
+        notes: null,
+        receipt_number: receiptNumberFor(p.id),
+        amount: p.amount || 0,
+      })),
+      ...expenses.map(e => ({
+        type: 'expense',
+        date: String(e.expense_date || e.created_at || '').slice(0, 10),
+        property_id: e.property_id,
+        address: addressById[e.property_id] || null,
+        tenant_name: null,
+        unit_label: null,
+        method: null,
+        category: e.category,
+        notes: e.notes || null,
+        receipt_number: null,
+        amount: e.amount || 0,
+      })),
+    ].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
     res.json({
       success: true,
       range: { start, end },
+      transactions,
       summary: {
         income: totalIncome,
         expenses: totalExpenses,
@@ -2050,16 +2103,18 @@ app.post('/api/tenants/:tenant_id/invite', requireAuth, requireActiveBilling, as
 // Tenant portal: my lease/rental info
 app.get('/api/tenant-portal/me', requireTenantAuth, async (req, res) => {
   try {
-    const { data: property, error: propertyError } = await supabase
+    const { data: propertyRow, error: propertyError } = await supabase
       .from('properties')
-      .select('address')
+      .select('address, user_id')
       .eq('id', req.tenant.property_id)
       .single();
-    if (propertyError || !property) {
+    if (propertyError || !propertyRow) {
       return res.status(404).json({ error: 'Property not found' });
     }
 
-    res.json({ success: true, tenant: req.tenant, property });
+    const landlordName = await getLandlordDisplayName(propertyRow.user_id);
+    const property = { address: propertyRow.address };
+    res.json({ success: true, tenant: req.tenant, property, landlord_name: landlordName });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -2116,7 +2171,7 @@ app.get('/api/tenant-portal/payments', requireTenantAuth, async (req, res) => {
 
     res.json({
       success: true,
-      payments,
+      payments: (payments || []).map(p => ({ ...p, receipt_number: receiptNumberFor(p.id) })),
       balance: {
         rent_amount: expected,
         collected_this_month: collectedThisMonth,
@@ -3666,7 +3721,7 @@ async function generateLandlordWelcomeMessage(landlordName) {
   return withSmsFooter(extractClaudeText(message));
 }
 
-async function generatePaymentConfirmationMessage(tenantName, amount) {
+async function generatePaymentConfirmationMessage(tenantName, amountText, lang = 'en') {
   const message = await anthropic.messages.create({
     model: 'claude-opus-5',
     // claude-opus-5 reasons adaptively by default, and that reasoning counts
@@ -3680,7 +3735,7 @@ async function generatePaymentConfirmationMessage(tenantName, amount) {
     messages: [
       {
         role: 'user',
-        content: `Write a brief, friendly SMS confirmation message (under 160 characters) confirming a rent payment. Tenant name: ${tenantName}. Amount: $${amount}. Be warm and professional.`
+        content: `Write a brief, friendly SMS confirmation message (under 160 characters) confirming a rent payment. Tenant name: ${tenantName}. Amount: ${amountText}. Write it in ${lang === 'fr' ? 'Canadian French' : 'English'}. Be warm and professional. Reply with the message only.`
       }
     ]
   });
@@ -3957,16 +4012,16 @@ function buildSubscriptionConfirmedEmail(language, { firstName, planLabel, trial
   return { subject, html };
 }
 
-function generateReceipt(tenantName, amount, paymentDate, paymentMethod) {
-  return {
-    tenant_name: tenantName,
-    amount,
-    payment_date: paymentDate,
-    payment_method: paymentMethod,
-    receipt_number: `REC-${Date.now()}`,
-    timestamp: new Date()
-  };
+// Rent receipt helpers (number, money, email) live in lib/receipts.js.
+async function getLandlordDisplayName(userId) {
+  try {
+    const { data } = await supabase.from('customers').select('name, email').eq('user_id', userId).single();
+    return (data && (data.name || data.email)) || null;
+  } catch (_) {
+    return null;
+  }
 }
+
 
 // ============================================
 // AUTOMATED RENT REMINDERS
