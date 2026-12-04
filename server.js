@@ -47,6 +47,7 @@ const Stripe = require('stripe');
 const twilio = require('twilio');
 const { Resend } = require('resend');
 const { receiptNumberFor, formatCentsCAD, generateReceipt, buildRentReceiptEmail } = require('./lib/receipts');
+const { EMAIL_LOGO_URL, brandEmailHtml } = require('./lib/emailBrand');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -3804,7 +3805,7 @@ async function sendEmail(to, subject, html) {
       from: MAIL_FROM,
       to,
       subject,
-      html
+      html: brandEmailHtml(html)
     });
     return result;
   } catch (error) {
@@ -3910,7 +3911,7 @@ function buildTrialEndingEmail(language, daysLeft, planLabel, monthlyPrice) {
 // gold gradient CTA button and logo lockup, since this is the first thing
 // a brand-new paying... well, not-yet-paying-for-30-days landlord sees
 // after checkout, and it should look like the rest of the product.
-const EMAIL_LOGO_URL = 'https://app.praedium.pro/praedium-logo-email-v2.png';
+// EMAIL_LOGO_URL comes from lib/emailBrand.js (shared with the branded header).
 const EMAIL_FONT = "'Public Sans',Helvetica,Arial,sans-serif";
 
 function buildSubscriptionConfirmedEmail(language, { firstName, planLabel, trialEndDate, monthlyPriceDisplay, dashboardUrl }) {
