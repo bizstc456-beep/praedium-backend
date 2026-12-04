@@ -44,3 +44,15 @@ describe('buildRentReceiptEmail', () => {
     expect(html).not.toContain('<Tremblay>');
   });
 });
+
+describe('unit label on the receipt', () => {
+  const make = (unitLabel) => generateReceipt({ id: 'abc', amount: 100, payment_date: '2026-12-01' }, { tenantName: 'A', address: '1 rue X', unitLabel });
+  test('a label that already says Unit is not doubled', () => {
+    expect(buildRentReceiptEmail('en', make('Unit 1')).html).toContain('1 rue X · Unit 1');
+    expect(buildRentReceiptEmail('en', make('Unit 1')).html).not.toContain('Unit Unit');
+  });
+  test('a bare number gets the unit word in each language', () => {
+    expect(buildRentReceiptEmail('en', make('3')).html).toContain('1 rue X · Unit 3');
+    expect(buildRentReceiptEmail('fr', make('3')).html).toContain('1 rue X · Logement 3');
+  });
+});
