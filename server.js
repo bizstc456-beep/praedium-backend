@@ -48,6 +48,7 @@ const twilio = require('twilio');
 const { Resend } = require('resend');
 const { receiptNumberFor, formatCentsCAD, generateReceipt, buildRentReceiptEmail } = require('./lib/receipts');
 const { EMAIL_LOGO_URL, brandEmailHtml } = require('./lib/emailBrand');
+const { analyzePayments, extractJson } = require('./lib/paymentAnalysis');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -119,6 +120,16 @@ const authLimiter = rateLimit({
 });
 app.use('/api/', apiLimiter);
 app.use('/api/auth/', authLimiter);
+// AI features (receipt scanning, lease review, payment insights) call Claude,
+// which costs money per request -- a tighter cap keeps a runaway script or
+// a stuck button from running up the bill.
+const aiLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many AI requests. Please wait a few minutes and try again.' },
+});
 
 // The Stripe webhook route needs the raw request body (not JSON-parsed) to
 // verify the signature, so it must be excluded from the global JSON parser.
@@ -1321,6 +1332,201 @@ app.get('/api/payments/property/:property_id', requireAuth, requireActiveBilling
     res.json({ success: true, payments: data });
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// AI FEATURES
+// ============================================
+// All three read data the landlord already has (a receipt photo, a lease,
+// payments recorded in Praedium) and return a draft the landlord checks.
+// Nothing is saved automatically.
+
+const AI_MODEL = 'claude-opus-5';
+const AI_FILE_TYPES = {
+  'image/jpeg': 'image', 'image/png': 'image', 'image/webp': 'image', 'image/gif': 'image',
+  'application/pdf': 'document',
+};
+
+// Turns an uploaded file into a Claude content block, or null when Claude
+// can't read that type (HEIC photos, Word files).
+function fileToClaudeBlock(file) {
+  const kind = AI_FILE_TYPES[file.mimetype];
+  if (!kind) return null;
+  return {
+    type: kind,
+    source: { type: 'base64', media_type: file.mimetype, data: file.buffer.toString('base64') },
+  };
+}
+
+async function askClaudeForJson(content, { maxTokens = 4096, effort = 'low' } = {}) {
+  const response = await anthropic.messages.create({
+    model: AI_MODEL,
+    max_tokens: maxTokens,
+    output_config: { effort },
+    messages: [{ role: 'user', content }],
+  });
+  return extractJson(extractClaudeText(response));
+}
+
+async function assertManagesTenant(req, tenantId) {
+  const { data: tenant } = await supabase.from('tenants').select('*').eq('id', tenantId).single();
+  if (!tenant) return { error: [404, 'Tenant not found'] };
+  const { data: property } = await supabase.from('properties').select('user_id, address').eq('id', tenant.property_id).single();
+  const isAdmin = ADMIN_EMAILS.includes((req.user.email || '').toLowerCase());
+  if (!property || (property.user_id !== req.user.id && !isAdmin)) return { error: [403, 'You do not manage this tenant'] };
+  return { tenant, property };
+}
+
+const aiLang = (req) => (req.query.lang === 'fr' || req.body?.lang === 'fr' ? 'fr' : 'en');
+
+// ---------- 1. Receipt scanning ----------
+app.post('/api/expenses/scan-receipt', aiLimiter, requireAuth, requireActiveBilling, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    const block = fileToClaudeBlock(req.file);
+    if (!block) {
+      return res.status(400).json({ error: 'Upload a photo (JPG, PNG, WEBP) or a PDF of the receipt.', code: 'unsupported_file' });
+    }
+    const data = await askClaudeForJson([
+      block,
+      { type: 'text', text: `This is a receipt or invoice for an expense on a rental property in Canada.
+Return ONLY a JSON object, no other text:
+{"amount": total paid in dollars as a number including taxes (null if unreadable),
+ "date": "YYYY-MM-DD" (null if not shown),
+ "vendor": business name (null if not shown),
+ "category": one of ${JSON.stringify(EXPENSE_CATEGORIES)},
+ "description": what was bought or done, under 80 characters}
+Category guide: repairs = repairs, maintenance, hardware, contractors, cleaning, snow removal; insurance = insurance premiums; taxes = municipal or school taxes; mortgage = mortgage payments; utilities = electricity, heating, water, gas, internet; management = property management or bookkeeping fees; other = anything else.` },
+    ]);
+    const amount = Number(data.amount);
+    res.json({
+      success: true,
+      amount_cents: Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) : null,
+      date: /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) ? data.date : null,
+      vendor: data.vendor ? String(data.vendor).slice(0, 120) : null,
+      category: EXPENSE_CATEGORIES.includes(data.category) ? data.category : 'other',
+      description: data.description ? String(data.description).slice(0, 200) : null,
+    });
+  } catch (error) {
+    console.error('Receipt scan failed:', error);
+    res.status(502).json({ error: 'Could not read this receipt. Try a clearer photo, or enter it by hand.', code: 'ai_failed' });
+  }
+});
+
+// ---------- 2. Lease review ----------
+app.post('/api/tenants/:tenant_id/lease-review', aiLimiter, requireAuth, requireActiveBilling, upload.single('file'), async (req, res) => {
+  try {
+    const check = await assertManagesTenant(req, req.params.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    const block = fileToClaudeBlock(req.file);
+    if (!block) {
+      return res.status(400).json({ error: 'Upload the lease as a PDF or as photos (JPG, PNG).', code: 'unsupported_file' });
+    }
+    const lang = aiLang(req);
+    const data = await askClaudeForJson([
+      block,
+      { type: 'text', text: `You are helping an independent landlord in Quebec, Canada review a residential lease (bail de logement).
+Read the lease and return ONLY a JSON object, no other text, written in ${lang === 'fr' ? 'Canadian French' : 'English'}:
+{"summary": 2 sentences describing the lease,
+ "tenant_names": [names of the tenants],
+ "unit": unit or apartment number (null if none),
+ "address": dwelling address (null if not shown),
+ "lease_start": "YYYY-MM-DD" or null,
+ "lease_end": "YYYY-MM-DD" or null (null for an indeterminate lease),
+ "rent_amount": monthly rent in dollars as a number, or null,
+ "rent_due_day": day of the month rent is due as a number, or null,
+ "services_included": [short items, e.g. heating, hot water, appliances, parking],
+ "lowest_rent_disclosed": the lowest rent paid in the last 12 months written in section G, as a number, or null,
+ "uses_mandatory_form": true if this is the mandatory Tribunal administratif du logement lease form, false if not, null if unsure,
+ "flags": [{"level": "warning" or "info", "title": short title, "detail": one or two sentences}]}
+For flags, check for things a Quebec landlord should know about, and only flag what you actually see in the document:
+- the lease is not on the mandatory TAL form;
+- section G (lowest rent in the last 12 months) is empty or missing;
+- a security or damage deposit beyond the first rent payment in advance (not allowed in Quebec);
+- post-dated cheques being required;
+- penalty clauses, automatic late fees beyond interest, or clauses waiving a tenant's rights;
+- missing signatures, missing dates, or rent and dates that don't add up;
+- anything else unusual. Add an "info" flag for useful facts (e.g. the notice window for the next renewal).
+Be factual and brief. This is a checklist, not legal advice.` },
+    ], { maxTokens: 8000, effort: 'medium' });
+
+    const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
+    const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : null);
+    res.json({
+      success: true,
+      review: {
+        summary: data.summary || '',
+        tenant_names: Array.isArray(data.tenant_names) ? data.tenant_names.slice(0, 6).map(String) : [],
+        unit: data.unit ? String(data.unit) : null,
+        address: data.address ? String(data.address) : null,
+        lease_start: day(data.lease_start),
+        lease_end: day(data.lease_end),
+        rent_amount: num(data.rent_amount),
+        rent_due_day: num(data.rent_due_day) && num(data.rent_due_day) >= 1 && num(data.rent_due_day) <= 31 ? num(data.rent_due_day) : null,
+        services_included: Array.isArray(data.services_included) ? data.services_included.slice(0, 12).map(String) : [],
+        lowest_rent_disclosed: num(data.lowest_rent_disclosed),
+        uses_mandatory_form: typeof data.uses_mandatory_form === 'boolean' ? data.uses_mandatory_form : null,
+        flags: Array.isArray(data.flags)
+          ? data.flags.slice(0, 12).map((f) => ({
+            level: f && f.level === 'warning' ? 'warning' : 'info',
+            title: String((f && f.title) || '').slice(0, 120),
+            detail: String((f && f.detail) || '').slice(0, 600),
+          }))
+          : [],
+      },
+    });
+  } catch (error) {
+    console.error('Lease review failed:', error);
+    res.status(502).json({ error: 'Could not review this lease. Try a clearer PDF, or try again in a moment.', code: 'ai_failed' });
+  }
+});
+
+// ---------- 3. Tenant payment insights ----------
+app.get('/api/tenants/:tenant_id/payment-insights', aiLimiter, requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const check = await assertManagesTenant(req, req.params.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    const { tenant } = check;
+    const { data: payments } = await supabase
+      .from('payments')
+      .select('payment_date, created_at, amount, status')
+      .eq('tenant_id', tenant.id);
+
+    const stats = analyzePayments({
+      payments: payments || [],
+      rentAmount: tenant.rent_amount || 0,
+      rentDueDay: tenant.rent_due_day,
+      leaseStart: tenant.lease_start_date,
+    });
+
+    // The numbers above are the source of truth; the AI only writes them up.
+    let summary = null;
+    if (stats.months_considered >= 2) {
+      const lang = aiLang(req);
+      try {
+        const firstName = String(tenant.name || '').split(' ')[0] || 'This tenant';
+        const response = await anthropic.messages.create({
+          model: AI_MODEL,
+          max_tokens: 1024,
+          output_config: { effort: 'low' },
+          messages: [{ role: 'user', content: `Write a short note for a landlord about their tenant's rent payment habits, in ${lang === 'fr' ? 'Canadian French' : 'English'}.
+Use only these figures from the landlord's own records (no other assumptions about the tenant):
+tenant first name: ${firstName}
+${JSON.stringify(stats)}
+"on_time" means paid within 2 days of the due date. Write 2 or 3 plain sentences: the pattern, the trend, then one practical suggestion (for example keep the automatic reminders, offer to move the due day closer to payday, or have a friendly conversation). No headings, no bullet points, no judgement of the person.` }],
+        });
+        summary = extractClaudeText(response).trim();
+      } catch (aiError) {
+        console.error('Payment insights summary failed:', aiError);
+      }
+    }
+
+    res.json({ success: true, tenant_name: tenant.name, stats, summary });
+  } catch (error) {
+    console.error('Payment insights failed:', error);
+    res.status(500).json({ error: 'Could not analyze payments right now.' });
   }
 });
 
