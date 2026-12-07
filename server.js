@@ -49,6 +49,16 @@ const { Resend } = require('resend');
 const { receiptNumberFor, formatCentsCAD, generateReceipt, buildRentReceiptEmail } = require('./lib/receipts');
 const { EMAIL_LOGO_URL, brandEmailHtml } = require('./lib/emailBrand');
 const { analyzePayments, extractJson } = require('./lib/paymentAnalysis');
+const {
+  addMonths: addMonthsStr,
+  addDays: addDaysStr,
+  formatLongDate,
+  escapeHtml,
+  buildRenewalNoticeHtml,
+  buildRenewalNoticeEmail,
+  renewalFollowUp,
+  planRenewalRollover,
+} = require('./lib/renewalNotice');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -2853,6 +2863,19 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
       .or('lease_end_date.not.is.null,is_month_to_month.eq.true');
     if (tenantsError) return res.status(400).json({ error: tenantsError.message });
 
+    // Yearly rent of each whole building: the TAL method spreads tax,
+    // insurance and major-work costs over the units by their share of it.
+    const { data: allRents } = await supabase
+      .from('tenants')
+      .select('property_id, rent_amount')
+      .in('property_id', propertyIds);
+    const buildingAnnualRent = {};
+    (allRents || []).forEach((r) => {
+      buildingAnnualRent[r.property_id] = (buildingAnnualRent[r.property_id] || 0) + (r.rent_amount || 0) * 12;
+    });
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const landlordName = await getLandlordDisplayName(user_id);
+
     const renewals = (tenants || [])
       .map(t => {
         const window = computeRenewalWindow(t);
@@ -2868,6 +2891,17 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
           is_month_to_month: !!t.is_month_to_month,
           planned_rent_change_date: t.planned_rent_change_date,
           renewal_notice_sent_at: t.renewal_notice_sent_at,
+          rent_amount: t.rent_amount,
+          has_email: !!t.email,
+          preferred_language: t.preferred_language === 'fr' ? 'fr' : (t.preferred_language === 'en' ? 'en' : null),
+          renewal_new_rent: t.renewal_new_rent ?? null,
+          renewal_effective_date: t.renewal_effective_date ?? null,
+          renewal_new_end_date: t.renewal_new_end_date ?? null,
+          renewal_response: t.renewal_response ?? null,
+          renewal_response_at: t.renewal_response_at ?? null,
+          follow_up: renewalFollowUp(t, todayStr),
+          building_annual_rent: buildingAnnualRent[t.property_id] || 0,
+          landlord_name: landlordName,
           ...window,
         };
       })
@@ -2885,6 +2919,137 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
     res.json({ success: true, renewals });
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------- Lease-modification notice ----------
+// action: 'preview' (nothing saved), 'save' (keep the terms, e.g. when the
+// landlord prints it), 'delivered' (saved + marked sent: handed over or
+// mailed by the landlord), 'email' (saved, emailed to the tenant, marked sent).
+const RENEWAL_ACTIONS = ['preview', 'save', 'delivered', 'email'];
+const isDateStr = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+
+function dwellingLabel(property, unitLabel, lang) {
+  const street = [property.address, property.city].filter(Boolean).join(', ');
+  const raw = String(unitLabel || '').trim();
+  if (!raw) return street;
+  const unit = /^(unit|suite|apt|apartment|app|logement|local|unité|unite)\b/i.test(raw)
+    ? raw
+    : `${lang === 'fr' ? 'app.' : 'apt.'} ${raw}`;
+  return `${street}, ${unit}`;
+}
+
+app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const check = await assertManagesTenant(req, req.params.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    const { tenant } = check;
+    const b = req.body || {};
+    const action = RENEWAL_ACTIONS.includes(b.action) ? b.action : 'preview';
+    const lang = b.lang === 'fr' ? 'fr' : 'en';
+    const newRent = Math.round(Number(b.new_rent));
+    if (!Number.isFinite(newRent) || newRent <= 0) return res.status(400).json({ error: 'Enter the new monthly rent.' });
+    if (!isDateStr(b.effective_date)) return res.status(400).json({ error: 'Choose the date the change starts.' });
+    const newEndDate = !tenant.is_month_to_month && isDateStr(b.new_end_date) ? b.new_end_date : null;
+    if (newEndDate && newEndDate <= b.effective_date) return res.status(400).json({ error: 'The new lease end must be after the start date.' });
+    const landlordName = String(b.landlord_name || '').trim().slice(0, 120);
+    if (!landlordName) return res.status(400).json({ error: 'Enter your name as it appears on the lease.' });
+
+    const { data: property } = await supabase
+      .from('properties').select('address, city, postal_code').eq('id', tenant.property_id).single();
+
+    const notice = {
+      landlordName,
+      landlordAddress: String(b.landlord_address || '').trim().slice(0, 300),
+      landlordPhone: String(b.landlord_phone || '').trim().slice(0, 40),
+      landlordEmail: req.user.email || '',
+      tenantName: tenant.name,
+      dwelling: dwellingLabel(property || {}, tenant.unit_label, lang),
+      leaseEnd: tenant.is_month_to_month ? null : (tenant.lease_end_date ? String(tenant.lease_end_date).slice(0, 10) : null),
+      effectiveDate: b.effective_date,
+      currentRent: tenant.rent_amount || 0,
+      newRent,
+      newEndDate,
+      otherChanges: String(b.other_changes || '').slice(0, 1500),
+      noticeDate: new Date().toISOString().slice(0, 10),
+    };
+    const noticeHtml = buildRenewalNoticeHtml(lang, notice);
+    if (action === 'preview') return res.json({ success: true, notice_html: noticeHtml });
+
+    if (action === 'email' && !tenant.email) {
+      return res.status(400).json({ error: 'This tenant has no email address. Print the notice instead, or add their email first.' });
+    }
+
+    const updates = {
+      renewal_new_rent: newRent,
+      renewal_effective_date: b.effective_date,
+      renewal_new_end_date: newEndDate,
+      renewal_response: null,
+      renewal_response_at: null,
+    };
+    if (action === 'delivered' || action === 'email') updates.renewal_notice_sent_at = new Date();
+    const { data: saved, error: saveError } = await supabase
+      .from('tenants').update(updates).eq('id', tenant.id).select('*').single();
+    if (saveError) {
+      console.error('Saving renewal notice failed:', saveError.message);
+      return res.status(500).json({ error: 'Could not save the notice. If this keeps happening, the database update for lease renewals may not be applied yet.' });
+    }
+
+    let emailedTo = null;
+    if (action === 'email') {
+      const { subject, html } = buildRenewalNoticeEmail(lang, notice);
+      await sendEmail(tenant.email, subject, html);
+      emailedTo = tenant.email;
+    }
+
+    res.json({
+      success: true,
+      notice_html: noticeHtml,
+      emailed_to: emailedTo,
+      renewal: {
+        renewal_notice_sent_at: saved.renewal_notice_sent_at,
+        renewal_new_rent: saved.renewal_new_rent,
+        renewal_effective_date: saved.renewal_effective_date,
+        renewal_new_end_date: saved.renewal_new_end_date,
+        renewal_response: saved.renewal_response,
+        renewal_response_at: saved.renewal_response_at,
+        follow_up: renewalFollowUp(saved, new Date().toISOString().slice(0, 10)),
+      },
+    });
+  } catch (error) {
+    console.error('Renewal notice failed:', error);
+    res.status(500).json({ error: 'Could not prepare the notice right now.' });
+  }
+});
+
+// The tenant's answer to the notice. response: accepted | refused | leaving
+// | null (back to waiting). response_date defaults to today.
+app.put('/api/tenants/:tenant_id/renewal-response', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const check = await assertManagesTenant(req, req.params.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    const { response, response_date } = req.body || {};
+    if (response !== null && !['accepted', 'refused', 'leaving'].includes(response)) {
+      return res.status(400).json({ error: 'Unknown answer.' });
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const updates = {
+      renewal_response: response,
+      renewal_response_at: response ? (isDateStr(response_date) ? response_date : today) : null,
+    };
+    const { data: saved, error } = await supabase
+      .from('tenants').update(updates).eq('id', check.tenant.id).select('*').single();
+    if (error) return res.status(500).json({ error: 'Could not save the answer.' });
+    res.json({
+      success: true,
+      renewal: {
+        renewal_response: saved.renewal_response,
+        renewal_response_at: saved.renewal_response_at,
+        follow_up: renewalFollowUp(saved, today),
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not save the answer.' });
   }
 });
 
@@ -5065,6 +5230,114 @@ async function sendTrialEndingReminders() {
 }
 
 cron.schedule('0 11 * * *', sendTrialEndingReminders);
+
+// ============================================
+// LEASE RENEWAL REMINDERS AND ROLLOVER
+// ============================================
+// Once a day:
+//  - an accepted change takes effect on its date (new rent, new lease end);
+//  - landlords get one email listing what needs doing: a notice window that
+//    opens today, a window that closes in 14 days with no notice sent, and a
+//    refused change whose TAL filing deadline is 7 days away.
+function buildRenewalReminderEmail(lang, landlordFirstName, items) {
+  const fr = lang === 'fr';
+  const url = 'https://app.praedium.pro/renewals';
+  const line = (it) => {
+    const who = `<strong>${escapeHtml(it.tenant)}</strong>${it.place ? ` (${escapeHtml(it.place)})` : ''}`;
+    if (it.kind === 'opens') {
+      return fr
+        ? `${who} : la période pour envoyer l’avis de renouvellement commence aujourd’hui et se termine le ${formatLongDate(it.date, 'fr')}.`
+        : `${who}: the window to send the renewal notice opens today and closes on ${formatLongDate(it.date, 'en')}.`;
+    }
+    if (it.kind === 'closing') {
+      return fr
+        ? `${who} : il reste 14 jours pour envoyer l’avis (jusqu’au ${formatLongDate(it.date, 'fr')}). Après, le bail se renouvelle aux mêmes conditions.`
+        : `${who}: 14 days left to send the notice (until ${formatLongDate(it.date, 'en')}). After that, the lease renews on the same terms.`;
+    }
+    return fr
+      ? `${who} a refusé la modification. Pour demander au TAL de fixer le loyer, faites la demande d’ici le ${formatLongDate(it.date, 'fr')}.`
+      : `${who} refused the change. To ask the TAL to set the rent, apply by ${formatLongDate(it.date, 'en')}.`;
+  };
+  const subject = fr ? 'Renouvellements de bail : à faire' : 'Lease renewals: action needed';
+  const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml(landlordFirstName || '')},</p>
+<ul style="padding-left:20px">${items.map((it) => `<li style="margin:0 0 10px">${line(it)}</li>`).join('')}</ul>
+<p><a href="${url}" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Préparer les avis' : 'Prepare the notices'}</a></p>
+<p style="font-size:12.5px;color:#6b6257">${fr ? 'Rappel général, pas un avis juridique.' : 'General reminder, not legal advice.'}</p>
+</div>`;
+  return { subject, html };
+}
+
+async function runRenewalJobs() {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const { data: tenants, error } = await supabase
+      .from('tenants')
+      .select('*')
+      .or('lease_end_date.not.is.null,is_month_to_month.eq.true');
+    if (error) {
+      console.error('runRenewalJobs: tenant query failed', error.message);
+      return;
+    }
+    if (!tenants || tenants.length === 0) return;
+
+    const propertyIds = [...new Set(tenants.map((t) => t.property_id))];
+    const { data: properties } = await supabase.from('properties').select('id, user_id, address').in('id', propertyIds);
+    const propertyById = {};
+    (properties || []).forEach((p) => { propertyById[p.id] = p; });
+
+    const byLandlord = {};
+    for (const t of tenants) {
+      const property = propertyById[t.property_id];
+      if (!property) continue;
+
+      const rollover = planRenewalRollover(t, today);
+      if (rollover) {
+        const { error: rollError } = await supabase.from('tenants').update(rollover).eq('id', t.id);
+        if (rollError) console.error(`Renewal rollover failed for tenant ${t.id}:`, rollError.message);
+        continue;
+      }
+
+      const items = [];
+      const place = [property.address, t.unit_label].filter(Boolean).join(', ');
+      if (!t.renewal_notice_sent_at) {
+        const w = computeRenewalWindow(t);
+        if (w && w.window_end) {
+          if (w.days_until_window_opens === 0) items.push({ kind: 'opens', tenant: t.name, place, date: w.window_end });
+          else if (w.status === 'in_window' && w.days_until_window_closes === 14) items.push({ kind: 'closing', tenant: t.name, place, date: w.window_end });
+        }
+      } else {
+        const f = renewalFollowUp(t, today);
+        if (f && f.stage === 'refused' && f.days_left === 7) items.push({ kind: 'tal', tenant: t.name, place, date: f.tal_deadline });
+      }
+      if (items.length) (byLandlord[property.user_id] = byLandlord[property.user_id] || []).push(...items);
+    }
+
+    const landlordIds = Object.keys(byLandlord);
+    if (landlordIds.length === 0) return;
+    const { data: customers } = await supabase
+      .from('customers')
+      .select('user_id, email, name, preferred_language, subscription_status')
+      .in('user_id', landlordIds);
+    for (const c of customers || []) {
+      if (!c.email || c.subscription_status === 'canceled') continue;
+      try {
+        const lang = c.preferred_language === 'fr' ? 'fr' : 'en';
+        const { subject, html } = buildRenewalReminderEmail(lang, (c.name || '').split(' ')[0], byLandlord[c.user_id]);
+        await sendEmail(c.email, subject, html);
+      } catch (emailErr) {
+        console.error(`Renewal reminder email failed for ${c.user_id}:`, emailErr.message);
+      }
+    }
+  } catch (err) {
+    console.error('runRenewalJobs failed:', err.message);
+  }
+}
+
+if (process.env.NODE_ENV !== 'test') {
+  cron.schedule('20 9 * * *', runRenewalJobs);
+}
+
 
 // Upload errors (e.g. a file over the multer size limit) are thrown by
 // the upload.single(...) middleware before a route's own try/catch runs,
