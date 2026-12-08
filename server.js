@@ -3391,13 +3391,19 @@ app.get('/api/tenants/landlord/:user_id', requireAuth, requireActiveBilling, asy
       // flags shorter leases weeks before their real (1-2 month) window
       // actually opens, and completely misses month-to-month tenants.
       const renewalWindow = computeRenewalWindow(t);
+      // The signed answer image and the stored notice are only needed for
+      // the PDF; keep the list light.
+      const { renewal_tenant_signature: _sig, renewal_notice: _notice, ...rest } = t;
       return {
-        ...t,
+        ...rest,
         collected_this_month: collected,
         pending_amount: pending,
         status: pending > 0 ? 'pending' : 'paid',
-        renewal_soon: !!renewalWindow && (renewalWindow.status === 'in_window' || renewalWindow.status === 'window_passed'),
+        // Once the notice is sent, "lease ends soon" is handled: the renewal
+        // status below takes over.
+        renewal_soon: !t.renewal_notice_sent_at && !!renewalWindow && (renewalWindow.status === 'in_window' || renewalWindow.status === 'window_passed'),
         renewal_window_status: renewalWindow ? renewalWindow.status : null,
+        renewal_follow_up: renewalFollowUp(t, quebecToday()),
         days_until_lease_end: daysUntilLeaseEnd,
       };
     });
