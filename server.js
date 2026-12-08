@@ -5801,7 +5801,7 @@ app.get('/api/etransfer/settings', requireAuth, requireActiveBilling, async (req
       account_email: (c && c.email) || req.user.email,
       cheque_payable_to: (c && c.cheque_payable_to) || '',
       last_interac_email_at: c ? c.last_interac_email_at : null,
-      gmail_forward: c && c.gmail_forward_code ? { code: c.gmail_forward_code, link: c.gmail_forward_link, at: c.gmail_forward_at } : null,
+      gmail_forward: c && (c.gmail_forward_code || c.gmail_forward_link) ? { code: c.gmail_forward_code, link: c.gmail_forward_link, at: c.gmail_forward_at } : null,
       review_count: count || 0,
     });
   } catch (error) {

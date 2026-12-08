@@ -99,3 +99,24 @@ describe('hand-forwarded copies', () => {
     expect(r.fromInterac).toBe(false);
   });
 });
+
+describe('Gmail confirmation with a link only', () => {
+  test('reads the link from the HTML', () => {
+    const r = parseGmailForwardingConfirmation({
+      from: 'forwarding-noreply@google.com',
+      subject: '(Gmail Forwarding Confirmation - Receive Mail from polostc450@gmail.com)',
+      text: 'please click the link below:\n\nhttps://mail-settings.google.com/mail/vf-%5BANGjdJ_zpHTo-\nrfkVXkN9WbXDnlQi7Qb99w-DIE-erXc8zXO7NtItjnz7YfuUh8\n',
+      html: '<a href="https://mail-settings.google.com/mail/vf-%5BANGjdJ_zpHTo-rfkVXkN9WbXDnlQi7Qb99w-DIE-erXc8zXO7NtItjnz7YfuUh8">https://mail-settings...</a>',
+    });
+    expect(r.code).toBeNull();
+    expect(r.link).toBe('https://mail-settings.google.com/mail/vf-%5BANGjdJ_zpHTo-rfkVXkN9WbXDnlQi7Qb99w-DIE-erXc8zXO7NtItjnz7YfuUh8');
+  });
+  test('rejoins a link wrapped over two lines in plain text', () => {
+    const r = parseGmailForwardingConfirmation({
+      from: 'forwarding-noreply@google.com',
+      subject: '(Gmail Forwarding Confirmation - Receive Mail from polostc450@gmail.com)',
+      text: 'confirm:\n\nhttps://mail-settings.google.com/mail/vf-%5BANGjdJ_zpHTo-\nrfkVXkN9WbXDnlQi7Qb99w-DIE\n\nThanks',
+    });
+    expect(r.link).toBe('https://mail-settings.google.com/mail/vf-%5BANGjdJ_zpHTo-rfkVXkN9WbXDnlQi7Qb99w-DIE');
+  });
+});
