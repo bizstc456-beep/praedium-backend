@@ -58,7 +58,9 @@ const {
   buildRenewalNoticeEmail,
   renewalFollowUp,
   planRenewalRollover,
+  isPngDataUrl,
 } = require('./lib/renewalNotice');
+const { buildRenewalNoticePdf } = require('./lib/renewalPdf');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -111,6 +113,8 @@ app.use(cors({
     console.error(`CORS rejected origin: "${origin}" (allowed: ${allowedOrigins.join(', ')})`);
     return callback(new Error('Not allowed by CORS'));
   },
+  // Lets the app read the file name of PDF downloads.
+  exposedHeaders: ['Content-Disposition'],
 }));
 
 // Rate limiting: general API traffic gets a generous cap, auth endpoints
@@ -147,7 +151,8 @@ app.use((req, res, next) => {
   if (req.originalUrl === '/api/webhooks/stripe') {
     return next();
   }
-  return express.json()(req, res, next);
+  // 300kb leaves room for a drawn signature (a PNG sent as text).
+  return express.json({ limit: '300kb' })(req, res, next);
 });
 
 // Supabase (Database)
@@ -1175,6 +1180,7 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
       address: property.address,
       unitLabel: tenantData.unit_label,
     });
+    receipt.landlord_signature = await getLandlordSignature(property.user_id);
 
     // Receipt by email: on by default, skipped when the landlord unticks it
     // or the tenant has no email. Best-effort, like the SMS.
@@ -2330,8 +2336,10 @@ app.get('/api/tenant-portal/me', requireTenantAuth, async (req, res) => {
     }
 
     const landlordName = await getLandlordDisplayName(propertyRow.user_id);
+    const landlordSignature = await getLandlordSignature(propertyRow.user_id);
     const property = { address: propertyRow.address };
-    res.json({ success: true, tenant: req.tenant, property, landlord_name: landlordName });
+    const { renewal_tenant_signature: _sig, renewal_notice: _notice, ...tenant } = req.tenant;
+    res.json({ success: true, tenant, property, landlord_name: landlordName, landlord_signature: landlordSignature });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -2900,6 +2908,9 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
           renewal_response: t.renewal_response ?? null,
           renewal_response_at: t.renewal_response_at ?? null,
           follow_up: renewalFollowUp(t, todayStr),
+          has_notice: !!t.renewal_notice,
+          renewal_response_source: t.renewal_response_source ?? null,
+          renewal_tenant_signed_at: t.renewal_tenant_signed_at ?? null,
           building_annual_rent: buildingAnnualRent[t.property_id] || 0,
           landlord_name: landlordName,
           ...window,
@@ -2979,11 +2990,13 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
       otherChanges: String(b.other_changes || '').slice(0, 1500),
       noticeDate: quebecToday(),
     };
-    const noticeHtml = buildRenewalNoticeHtml(lang, notice);
-    if (action === 'preview') return res.json({ success: true, notice_html: noticeHtml });
+    const useSignature = b.use_signature !== false;
+    const landlordSignature = useSignature ? await getLandlordSignature(req.user.id) : null;
+    const noticeHtml = buildRenewalNoticeHtml(lang, notice, { landlordSignature });
+    if (action === 'preview') return res.json({ success: true, notice_html: noticeHtml, has_signature: !!landlordSignature });
 
     if (action === 'email' && !tenant.email) {
-      return res.status(400).json({ error: 'This tenant has no email address. Print the notice instead, or add their email first.' });
+      return res.status(400).json({ error: 'This tenant has no email address. Download the PDF instead, or add their email first.' });
     }
 
     const updates = {
@@ -2992,6 +3005,12 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
       renewal_new_end_date: newEndDate,
       renewal_response: null,
       renewal_response_at: null,
+      renewal_response_source: null,
+      renewal_tenant_signature: null,
+      renewal_tenant_signed_at: null,
+      // The notice as sent, so the PDF, the tenant portal and later
+      // downloads always show the same document.
+      renewal_notice: { lang, use_signature: useSignature, ...notice },
     };
     if (action === 'delivered' || action === 'email') updates.renewal_notice_sent_at = new Date();
     const { data: saved, error: saveError } = await supabase
@@ -3003,8 +3022,9 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
 
     let emailedTo = null;
     if (action === 'email') {
-      const { subject, html } = buildRenewalNoticeEmail(lang, notice);
-      await sendEmail(tenant.email, subject, html);
+      const pdf = await buildRenewalNoticePdf(lang, notice, { landlordSignature });
+      const { subject, html } = buildRenewalNoticeEmail(lang, notice, { portal: !!tenant.auth_user_id });
+      await sendEmail(tenant.email, subject, html, [{ filename: renewalPdfName(lang, notice), content: pdf }]);
       emailedTo = tenant.email;
     }
 
@@ -3012,15 +3032,8 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
       success: true,
       notice_html: noticeHtml,
       emailed_to: emailedTo,
-      renewal: {
-        renewal_notice_sent_at: saved.renewal_notice_sent_at,
-        renewal_new_rent: saved.renewal_new_rent,
-        renewal_effective_date: saved.renewal_effective_date,
-        renewal_new_end_date: saved.renewal_new_end_date,
-        renewal_response: saved.renewal_response,
-        renewal_response_at: saved.renewal_response_at,
-        follow_up: renewalFollowUp(saved, quebecToday()),
-      },
+      has_signature: !!landlordSignature,
+      renewal: renewalFieldsFor(saved),
     });
   } catch (error) {
     console.error('Renewal notice failed:', error);
@@ -3028,8 +3041,77 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
   }
 });
 
-// The tenant's answer to the notice. response: accepted | refused | leaving
-// | null (back to waiting). response_date defaults to today.
+function renewalPdfName(lang, notice) {
+  const who = String(notice.tenantName || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return `${lang === 'fr' ? 'avis-modification-bail' : 'lease-modification-notice'}-${who || 'tenant'}-${notice.noticeDate}.pdf`;
+}
+
+function renewalFieldsFor(t) {
+  return {
+    renewal_notice_sent_at: t.renewal_notice_sent_at,
+    renewal_new_rent: t.renewal_new_rent,
+    renewal_effective_date: t.renewal_effective_date,
+    renewal_new_end_date: t.renewal_new_end_date,
+    renewal_response: t.renewal_response,
+    renewal_response_at: t.renewal_response_at,
+    renewal_response_source: t.renewal_response_source ?? null,
+    renewal_tenant_signed_at: t.renewal_tenant_signed_at ?? null,
+    has_notice: !!t.renewal_notice,
+    follow_up: renewalFollowUp(t, quebecToday()),
+  };
+}
+
+function formatSignedAt(value, lang) {
+  if (!value) return '';
+  return new Intl.DateTimeFormat(lang === 'fr' ? 'fr-CA' : 'en-CA', {
+    timeZone: 'America/Toronto', dateStyle: 'long', timeStyle: 'short',
+  }).format(new Date(value));
+}
+
+// Everything needed to draw the saved notice for one tenant, with both
+// signatures and the tenant's answer when there is one.
+async function savedNoticeFor(tenant) {
+  const stored = tenant.renewal_notice;
+  if (!stored) return null;
+  const { lang, use_signature: useSignature, ...notice } = stored;
+  const { data: property } = await supabase.from('properties').select('user_id').eq('id', tenant.property_id).single();
+  const landlordSignature = useSignature !== false && property ? await getLandlordSignature(property.user_id) : null;
+  const signedOnline = tenant.renewal_response_source === 'tenant' && isPngDataUrl(tenant.renewal_tenant_signature);
+  const opts = {
+    landlordSignature,
+    tenantAnswer: signedOnline ? tenant.renewal_response : null,
+    tenantSignature: signedOnline ? tenant.renewal_tenant_signature : null,
+    tenantSignedAt: signedOnline ? formatSignedAt(tenant.renewal_tenant_signed_at, lang) : null,
+  };
+  return { lang: lang === 'fr' ? 'fr' : 'en', notice, opts, landlordUserId: property && property.user_id };
+}
+
+async function sendNoticePdf(res, tenant) {
+  const saved = await savedNoticeFor(tenant);
+  if (!saved) return res.status(404).json({ error: 'No notice has been prepared for this tenant yet.' });
+  const pdf = await buildRenewalNoticePdf(saved.lang, saved.notice, saved.opts);
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${renewalPdfName(saved.lang, saved.notice)}"`);
+  res.send(pdf);
+}
+
+// Landlord: the saved notice as a PDF (with the tenant's signed answer once
+// they've answered online).
+app.get('/api/tenants/:tenant_id/renewal-notice/pdf', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const check = await assertManagesTenant(req, req.params.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    await sendNoticePdf(res, check.tenant);
+  } catch (error) {
+    console.error('Renewal notice PDF failed:', error);
+    res.status(500).json({ error: 'Could not create the PDF right now.' });
+  }
+});
+
+// The tenant's answer to the notice, entered by the landlord. response:
+// accepted | refused | leaving | null (back to waiting). An answer the
+// tenant signed online is their proof: it can only be reset to waiting
+// (which lets them answer again), not swapped for another answer.
 app.put('/api/tenants/:tenant_id/renewal-response', requireAuth, requireActiveBilling, async (req, res) => {
   try {
     const check = await assertManagesTenant(req, req.params.tenant_id);
@@ -3038,24 +3120,118 @@ app.put('/api/tenants/:tenant_id/renewal-response', requireAuth, requireActiveBi
     if (response !== null && !['accepted', 'refused', 'leaving'].includes(response)) {
       return res.status(400).json({ error: 'Unknown answer.' });
     }
+    if (response !== null && check.tenant.renewal_response_source === 'tenant') {
+      return res.status(409).json({ error: 'The tenant answered and signed online. Set it back to "Waiting for answer" first if they changed their mind.' });
+    }
     const today = quebecToday();
     const updates = {
       renewal_response: response,
       renewal_response_at: response ? (isDateStr(response_date) ? response_date : today) : null,
+      renewal_response_source: response ? 'landlord' : null,
+      renewal_tenant_signature: null,
+      renewal_tenant_signed_at: null,
     };
     const { data: saved, error } = await supabase
       .from('tenants').update(updates).eq('id', check.tenant.id).select('*').single();
     if (error) return res.status(500).json({ error: 'Could not save the answer.' });
+    res.json({ success: true, renewal: renewalFieldsFor(saved) });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not save the answer.' });
+  }
+});
+
+// ---------- Tenant portal: answer the notice online ----------
+app.get('/api/tenant-portal/renewal', requireTenantAuth, async (req, res) => {
+  try {
+    const t = req.tenant;
+    if (!t.renewal_notice_sent_at || !t.renewal_notice) return res.json({ success: true, renewal: null });
+    const saved = await savedNoticeFor(t);
+    const followUp = renewalFollowUp(t, quebecToday());
     res.json({
       success: true,
       renewal: {
-        renewal_response: saved.renewal_response,
-        renewal_response_at: saved.renewal_response_at,
-        follow_up: renewalFollowUp(saved, today),
+        notice_html: buildRenewalNoticeHtml(saved.lang, saved.notice, saved.opts),
+        sent_at: t.renewal_notice_sent_at,
+        answer_by: followUp && followUp.answer_by ? followUp.answer_by : null,
+        response: t.renewal_response || null,
+        response_source: t.renewal_response_source || null,
+        signed_at: t.renewal_tenant_signed_at || null,
+        new_rent: t.renewal_new_rent,
+        effective_date: t.renewal_effective_date,
       },
     });
   } catch (error) {
-    res.status(500).json({ error: 'Could not save the answer.' });
+    console.error('Tenant renewal fetch failed:', error);
+    res.status(500).json({ error: 'Could not load the notice.' });
+  }
+});
+
+app.get('/api/tenant-portal/renewal/pdf', requireTenantAuth, async (req, res) => {
+  try {
+    if (!req.tenant.renewal_notice_sent_at) return res.status(404).json({ error: 'No notice to download.' });
+    await sendNoticePdf(res, req.tenant);
+  } catch (error) {
+    console.error('Tenant renewal PDF failed:', error);
+    res.status(500).json({ error: 'Could not create the PDF right now.' });
+  }
+});
+
+app.post('/api/tenant-portal/renewal-response', requireTenantAuth, async (req, res) => {
+  try {
+    const t = req.tenant;
+    const { response, signature_png } = req.body || {};
+    if (!t.renewal_notice_sent_at || !t.renewal_notice) return res.status(404).json({ error: 'There is no notice to answer.' });
+    if (t.renewal_response) return res.status(409).json({ error: 'You have already answered this notice. Contact your landlord if you need to change your answer.' });
+    if (!['accepted', 'refused', 'leaving'].includes(response)) return res.status(400).json({ error: 'Choose your answer.' });
+    if (!isPngDataUrl(signature_png) || String(signature_png).length > 200000) return res.status(400).json({ error: 'Sign in the box before sending.' });
+
+    const now = new Date();
+    const { data: saved, error } = await supabase
+      .from('tenants')
+      .update({
+        renewal_response: response,
+        renewal_response_at: quebecToday(),
+        renewal_response_source: 'tenant',
+        renewal_tenant_signature: signature_png,
+        renewal_tenant_signed_at: now,
+      })
+      .eq('id', t.id)
+      .is('renewal_response', null)
+      .select('*')
+      .single();
+    if (error || !saved) return res.status(409).json({ error: 'Your answer could not be saved. Refresh the page and try again.' });
+
+    // Tell the landlord right away, with the signed PDF attached.
+    try {
+      const notice = await savedNoticeFor(saved);
+      const { data: landlord } = await supabase
+        .from('customers').select('email, name, preferred_language').eq('user_id', notice.landlordUserId).single();
+      if (landlord && landlord.email) {
+        const lang = landlord.preferred_language === 'fr' ? 'fr' : 'en';
+        const label = {
+          en: { accepted: 'accepted the changes', refused: 'refused the changes (and is staying)', leaving: 'will leave when the lease ends' },
+          fr: { accepted: 'a accepté les modifications', refused: 'a refusé les modifications (et reste dans le logement)', leaving: 'quittera le logement à la fin du bail' },
+        }[lang][response];
+        const deadline = response === 'refused' ? renewalFollowUp(saved, quebecToday()).tal_deadline : null;
+        const subject = lang === 'fr' ? `${saved.name} a répondu à votre avis de renouvellement` : `${saved.name} answered your renewal notice`;
+        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((landlord.name || '').split(' ')[0])},</p>
+<p><strong>${escapeHtml(saved.name)}</strong> ${label}${lang === 'fr' ? ', et a signé en ligne.' : ', and signed online.'}</p>
+${deadline ? `<p>${lang === 'fr' ? `Pour demander au TAL de fixer le loyer, faites la demande d’ici le ${formatLongDate(deadline, 'fr')}.` : `To ask the TAL to set the rent, apply by ${formatLongDate(deadline, 'en')}.`}</p>` : ''}
+<p>${lang === 'fr' ? 'L’avis signé est joint en PDF.' : 'The signed notice is attached as a PDF.'}</p>
+<p><a href="https://app.praedium.pro/renewals" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Voir les renouvellements' : 'Open lease renewals'}</a></p>
+</div>`;
+        const pdf = await buildRenewalNoticePdf(notice.lang, notice.notice, notice.opts);
+        await sendEmail(landlord.email, subject, html, [{ filename: renewalPdfName(notice.lang, notice.notice), content: pdf }]);
+      }
+    } catch (notifyError) {
+      console.error('Renewal answer notification failed:', notifyError);
+    }
+
+    res.json({ success: true, response: saved.renewal_response, signed_at: saved.renewal_tenant_signed_at });
+  } catch (error) {
+    console.error('Tenant renewal answer failed:', error);
+    res.status(500).json({ error: 'Your answer could not be saved.' });
   }
 });
 
@@ -4172,7 +4348,7 @@ async function sendSMS(phone, message, user_id) {
 // Best-effort transactional email. Mirrors sendSMS's error handling: logs
 // and re-throws so a caller can catch it without the whole request failing
 // just because an email didn't go out.
-async function sendEmail(to, subject, html) {
+async function sendEmail(to, subject, html, attachments) {
   if (!resendClient) {
     console.error('sendEmail called but RESEND_API_KEY is not set -- email not sent:', subject);
     return null;
@@ -4182,7 +4358,8 @@ async function sendEmail(to, subject, html) {
       from: MAIL_FROM,
       to,
       subject,
-      html: brandEmailHtml(html)
+      html: brandEmailHtml(html),
+      ...(attachments && attachments.length ? { attachments } : {}),
     });
     return result;
   } catch (error) {
@@ -4391,6 +4568,15 @@ function buildSubscriptionConfirmedEmail(language, { firstName, planLabel, trial
 }
 
 // Rent receipt helpers (number, money, email) live in lib/receipts.js.
+async function getLandlordSignature(userId) {
+  try {
+    const { data } = await supabase.from('customers').select('signature_png').eq('user_id', userId).single();
+    return (data && isPngDataUrl(data.signature_png)) ? data.signature_png : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function getLandlordDisplayName(userId) {
   try {
     const { data } = await supabase.from('customers').select('name, email').eq('user_id', userId).single();
@@ -4833,7 +5019,7 @@ app.get('/api/account', requireAuth, async (req, res) => {
   try {
     const { data: account, error: accountError } = await supabase
       .from('customers')
-      .select('name, email, phone, preferred_language, deletion_requested_at')
+      .select('name, email, phone, preferred_language, deletion_requested_at, signature_png, mailing_address, contact_phone')
       .eq('user_id', req.user.id)
       .single();
 
@@ -4851,7 +5037,15 @@ app.get('/api/account', requireAuth, async (req, res) => {
 
 app.put('/api/account', requireAuth, async (req, res) => {
   try {
-    const { phone, preferred_language } = req.body;
+    const { phone, preferred_language, signature_png, mailing_address, contact_phone } = req.body;
+
+    // Saved signature (a PNG drawn in Settings), placed on lease notices and
+    // rent receipts. null removes it.
+    if (signature_png !== undefined && signature_png !== null) {
+      if (!isPngDataUrl(signature_png) || String(signature_png).length > 200000) {
+        return res.status(400).json({ error: 'Draw your signature again; it could not be saved.' });
+      }
+    }
 
     if (phone) {
       const digitsOnly = String(phone).replace(/[^\d+]/g, '');
@@ -4867,12 +5061,15 @@ app.put('/api/account', requireAuth, async (req, res) => {
     const updates = {};
     if (phone !== undefined) updates.phone = phone || null;
     if (preferred_language !== undefined) updates.preferred_language = preferred_language;
+    if (signature_png !== undefined) updates.signature_png = signature_png || null;
+    if (mailing_address !== undefined) updates.mailing_address = String(mailing_address || '').trim().slice(0, 300) || null;
+    if (contact_phone !== undefined) updates.contact_phone = String(contact_phone || '').trim().slice(0, 40) || null;
 
     const { data: account, error: updateError } = await supabase
       .from('customers')
       .update(updates)
       .eq('user_id', req.user.id)
-      .select('name, email, phone, preferred_language')
+      .select('name, email, phone, preferred_language, signature_png, mailing_address, contact_phone')
       .single();
 
     if (updateError) {

@@ -126,3 +126,37 @@ describe('planRenewalRollover', () => {
     expect(u).not.toHaveProperty('lease_end_date');
   });
 });
+
+describe('signatures', () => {
+  const sig = 'data:image/png;base64,iVBORw0KGgo=';
+  test('the landlord signature and the tenant answer show in the app version', () => {
+    const html = r.buildRenewalNoticeHtml('en', base, { landlordSignature: sig, tenantSignature: sig, tenantAnswer: 'refused', tenantSignedAt: 'Jan 20, 2027' });
+    expect(html.match(/<img /g)).toHaveLength(2);
+    expect(html).toContain('Signed online in Praedium on Jan 20, 2027');
+    expect(html).toContain('✓</span>I refuse');
+  });
+  test('anything that is not a PNG data URL is ignored', () => {
+    const html = r.buildRenewalNoticeHtml('en', base, { landlordSignature: 'javascript:alert(1)' });
+    expect(html).not.toContain('<img');
+    expect(r.isPngDataUrl('data:image/png;base64,AAAA')).toBe(true);
+    expect(r.isPngDataUrl('data:image/svg+xml;base64,AAAA')).toBe(false);
+  });
+  test('the email mentions the PDF and offers to answer online for portal tenants', () => {
+    const { html } = r.buildRenewalNoticeEmail('en', base, { portal: true });
+    expect(html).toContain('attached as a PDF');
+    expect(html).toContain('Answer online');
+    expect(r.buildRenewalNoticeEmail('en', base).html).not.toContain('Answer online');
+  });
+});
+
+describe('buildRenewalNoticePdf', () => {
+  const { buildRenewalNoticePdf } = require('../lib/renewalPdf');
+  test('makes a one-page PDF in each language', async () => {
+    for (const lang of ['en', 'fr']) {
+      const pdf = await buildRenewalNoticePdf(lang, { ...base, otherChanges: 'Parking space no. 4 is now included.' }, { tenantAnswer: 'accepted' });
+      const text = pdf.toString('latin1');
+      expect(text.startsWith('%PDF')).toBe(true);
+      expect((text.match(/\/Type \/Page\b/g) || []).length).toBe(1);
+    }
+  });
+});
