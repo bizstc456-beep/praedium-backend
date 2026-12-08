@@ -2873,7 +2873,7 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
     (allRents || []).forEach((r) => {
       buildingAnnualRent[r.property_id] = (buildingAnnualRent[r.property_id] || 0) + (r.rent_amount || 0) * 12;
     });
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = quebecToday();
     const landlordName = await getLandlordDisplayName(user_id);
 
     const renewals = (tenants || [])
@@ -2926,6 +2926,12 @@ app.get('/api/lease-renewals/landlord/:user_id', requireAuth, requireActiveBilli
 // action: 'preview' (nothing saved), 'save' (keep the terms, e.g. when the
 // landlord prints it), 'delivered' (saved + marked sent: handed over or
 // mailed by the landlord), 'email' (saved, emailed to the tenant, marked sent).
+// Today's date in Quebec as "YYYY-MM-DD". The server runs on UTC, which is
+// already tomorrow after 7 or 8 PM in Quebec.
+function quebecToday() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
 const RENEWAL_ACTIONS = ['preview', 'save', 'delivered', 'email'];
 const isDateStr = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
 
@@ -2971,7 +2977,7 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
       newRent,
       newEndDate,
       otherChanges: String(b.other_changes || '').slice(0, 1500),
-      noticeDate: new Date().toISOString().slice(0, 10),
+      noticeDate: quebecToday(),
     };
     const noticeHtml = buildRenewalNoticeHtml(lang, notice);
     if (action === 'preview') return res.json({ success: true, notice_html: noticeHtml });
@@ -3013,7 +3019,7 @@ app.post('/api/tenants/:tenant_id/renewal-notice', requireAuth, requireActiveBil
         renewal_new_end_date: saved.renewal_new_end_date,
         renewal_response: saved.renewal_response,
         renewal_response_at: saved.renewal_response_at,
-        follow_up: renewalFollowUp(saved, new Date().toISOString().slice(0, 10)),
+        follow_up: renewalFollowUp(saved, quebecToday()),
       },
     });
   } catch (error) {
@@ -3032,7 +3038,7 @@ app.put('/api/tenants/:tenant_id/renewal-response', requireAuth, requireActiveBi
     if (response !== null && !['accepted', 'refused', 'leaving'].includes(response)) {
       return res.status(400).json({ error: 'Unknown answer.' });
     }
-    const today = new Date().toISOString().slice(0, 10);
+    const today = quebecToday();
     const updates = {
       renewal_response: response,
       renewal_response_at: response ? (isDateStr(response_date) ? response_date : today) : null,
@@ -5270,7 +5276,7 @@ function buildRenewalReminderEmail(lang, landlordFirstName, items) {
 
 async function runRenewalJobs() {
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = quebecToday();
     const { data: tenants, error } = await supabase
       .from('tenants')
       .select('*')
