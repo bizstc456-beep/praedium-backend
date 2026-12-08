@@ -61,6 +61,7 @@ const {
   isPngDataUrl,
 } = require('./lib/renewalNotice');
 const { buildRenewalNoticePdf } = require('./lib/renewalPdf');
+const { parseInteracEmail, parseGmailForwardingConfirmation, matchTenant, normalize: normalizeName } = require('./lib/interac');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
 const cron = require('node-cron');
@@ -148,7 +149,7 @@ const aiLimiter = rateLimit({
 // The Stripe webhook route needs the raw request body (not JSON-parsed) to
 // verify the signature, so it must be excluded from the global JSON parser.
 app.use((req, res, next) => {
-  if (req.originalUrl === '/api/webhooks/stripe') {
+  if (req.originalUrl === '/api/webhooks/stripe' || req.originalUrl === '/api/webhooks/resend-inbound') {
     return next();
   }
   // 300kb leaves room for a drawn signature (a PNG sent as text).
@@ -873,12 +874,15 @@ function dayFromDateString(value) {
   return match ? Number(match[1]) : null;
 }
 
+const PAYMENT_PREFS = ['etransfer', 'cheque', 'cash', 'pad', 'other'];
+const toPaymentPref = (v) => (PAYMENT_PREFS.includes(v) ? v : null);
+
 app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => {
   try {
     const {
       property_id, name, email, phone, unit_label, rent_amount, lease_start_date, lease_end_date,
       lowest_rent_disclosed_amount, lowest_rent_disclosure_note,
-      is_month_to_month, planned_rent_change_date, rent_due_day,
+      is_month_to_month, planned_rent_change_date, rent_due_day, payment_method_pref,
     } = req.body;
 
     if (!property_id || !name || !phone) {
@@ -913,6 +917,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
           lease_end_date: toNullableDate(lease_end_date),
           lowest_rent_disclosed_amount: lowest_rent_disclosed_amount || null,
           lowest_rent_disclosure_note: lowest_rent_disclosure_note || null,
+          ...(payment_method_pref !== undefined ? { payment_method_pref: toPaymentPref(payment_method_pref) } : {}),
           is_month_to_month: !!is_month_to_month,
           planned_rent_change_date: toNullableDate(planned_rent_change_date),
           rent_due_day: toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date),
@@ -986,7 +991,7 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
     const {
       name, email, phone, unit_label, rent_amount, lease_start_date, lease_end_date,
       lowest_rent_disclosed_amount, lowest_rent_disclosure_note,
-      is_month_to_month, planned_rent_change_date, rent_due_day,
+      is_month_to_month, planned_rent_change_date, rent_due_day, payment_method_pref,
     } = req.body;
     const updates = {
       name,
@@ -1004,6 +1009,7 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
     if (rent_due_day !== undefined) {
       updates.rent_due_day = toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date);
     }
+    if (payment_method_pref !== undefined) updates.payment_method_pref = toPaymentPref(payment_method_pref);
 
     const { data, error } = await supabase
       .from('tenants')
@@ -1142,69 +1148,83 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
       return res.status(403).json({ error: 'You do not manage this tenant' });
     }
 
-    const { data: paymentData, error: paymentError } = await supabase
-      .from('payments')
-      .insert([
-        {
-          tenant_id,
-          amount,
-          payment_date: payment_date || new Date(),
-          payment_method,
-          status: 'paid',
-          created_at: new Date()
-        }
-      ])
-      .select();
+    const result = await recordRentPayment({
+      tenantId: tenant_id,
+      tenantData,
+      property,
+      amount,
+      paymentDate: payment_date,
+      paymentMethod: payment_method,
+      sendReceipt: send_receipt !== false,
+    });
+    if (result.error) return res.status(400).json({ error: result.error });
 
-    if (paymentError) {
-      return res.status(400).json({ error: paymentError.message });
-    }
+    res.json({ success: true, payment: result.payment, message: result.message, receipt: result.receipt });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
-    const tenantLang = tenantData.preferred_language === 'fr' ? 'fr' : 'en';
+// Records a rent payment, texts the tenant a confirmation and emails the
+// receipt. Used when the landlord records a payment and when an Interac
+// e-Transfer is matched automatically.
+// tenantData: { name, phone, email, unit_label, preferred_language }
+// property: { user_id, address }
+async function recordRentPayment({ tenantId, tenantData, property, amount, paymentDate, paymentMethod, sendReceipt = true, source = 'manual', interacReference = null }) {
+  const { data: paymentData, error: paymentError } = await supabase
+    .from('payments')
+    .insert([{
+      tenant_id: tenantId,
+      amount,
+      payment_date: paymentDate || new Date(),
+      payment_method: paymentMethod,
+      status: 'paid',
+      created_at: new Date(),
+      ...(source !== 'manual' ? { source } : {}),
+      ...(interacReference ? { interac_reference: interacReference } : {}),
+    }])
+    .select();
+  if (paymentError) return { error: paymentError.message };
 
-    // A payment is already recorded at this point -- a failed confirmation
-    // text is logged but shouldn't make the request look like it failed.
-    // amount is in cents, so the text gets the formatted dollar amount.
-    let message = null;
+  const tenantLang = tenantData.preferred_language === 'fr' ? 'fr' : 'en';
+
+  // A payment is already recorded at this point -- a failed confirmation
+  // text is logged but shouldn't make the request look like it failed.
+  // amount is in cents, so the text gets the formatted dollar amount.
+  let message = null;
+  if (tenantData.phone) {
     try {
       message = await generatePaymentConfirmationMessage(tenantData.name, formatCentsCAD(amount, tenantLang), tenantLang);
       await sendSMS(tenantData.phone, message, property.user_id);
     } catch (smsError) {
       console.error('Payment confirmation SMS failed:', smsError);
     }
-
-    const landlordName = await getLandlordDisplayName(property.user_id);
-    const receipt = generateReceipt(paymentData[0], {
-      tenantName: tenantData.name,
-      landlordName,
-      address: property.address,
-      unitLabel: tenantData.unit_label,
-    });
-    receipt.landlord_signature = await getLandlordSignature(property.user_id);
-
-    // Receipt by email: on by default, skipped when the landlord unticks it
-    // or the tenant has no email. Best-effort, like the SMS.
-    let receiptEmailed = false;
-    if (send_receipt !== false && tenantData.email) {
-      try {
-        const { subject, html } = buildRentReceiptEmail(tenantLang, receipt);
-        const sent = await sendEmail(tenantData.email, subject, html);
-        receiptEmailed = !!sent;
-      } catch (emailError) {
-        console.error('Payment receipt email failed:', emailError);
-      }
-    }
-
-    res.json({
-      success: true,
-      payment: paymentData[0],
-      message,
-      receipt: { ...receipt, emailed_to: receiptEmailed ? tenantData.email : null }
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
   }
-});
+
+  const landlordName = await getLandlordDisplayName(property.user_id);
+  const receipt = generateReceipt(paymentData[0], {
+    tenantName: tenantData.name,
+    landlordName,
+    address: property.address,
+    unitLabel: tenantData.unit_label,
+  });
+  receipt.landlord_signature = await getLandlordSignature(property.user_id);
+
+  // Receipt by email: on by default, skipped when the landlord unticks it
+  // or the tenant has no email. Best-effort, like the SMS.
+  let receiptEmailed = false;
+  if (sendReceipt && tenantData.email) {
+    try {
+      const { subject, html } = buildRentReceiptEmail(tenantLang, receipt);
+      const sent = await sendEmail(tenantData.email, subject, html);
+      receiptEmailed = !!sent;
+    } catch (emailError) {
+      console.error('Payment receipt email failed:', emailError);
+    }
+  }
+
+  return { payment: paymentData[0], message, receipt: { ...receipt, emailed_to: receiptEmailed ? tenantData.email : null } };
+}
 // Cancel the most recently recorded payment for a tenant you manage
 app.delete('/api/payments/:tenant_id/latest', requireAuth, requireActiveBilling, async (req, res) => {
   try {
@@ -2338,8 +2358,16 @@ app.get('/api/tenant-portal/me', requireTenantAuth, async (req, res) => {
     const landlordName = await getLandlordDisplayName(propertyRow.user_id);
     const landlordSignature = await getLandlordSignature(propertyRow.user_id);
     const property = { address: propertyRow.address };
-    const { renewal_tenant_signature: _sig, renewal_notice: _notice, ...tenant } = req.tenant;
-    res.json({ success: true, tenant, property, landlord_name: landlordName, landlord_signature: landlordSignature });
+    const { renewal_tenant_signature: _sig, renewal_notice: _notice, etransfer_senders: _senders, ...tenant } = req.tenant;
+    // How to pay rent, from the landlord's settings.
+    const { data: payTo } = await supabase
+      .from('customers').select('etransfer_email, cheque_payable_to, email').eq('user_id', propertyRow.user_id).single();
+    const paymentInfo = {
+      method: req.tenant.payment_method_pref || null,
+      etransfer_email: (payTo && (payTo.etransfer_email || payTo.email)) || null,
+      cheque_payable_to: (payTo && payTo.cheque_payable_to) || landlordName,
+    };
+    res.json({ success: true, tenant, property, landlord_name: landlordName, landlord_signature: landlordSignature, payment_info: paymentInfo });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -5547,6 +5575,375 @@ if (process.env.NODE_ENV !== 'test') {
   cron.schedule('20 9 * * *', runRenewalJobs);
 }
 
+// ============================================
+// INTERAC E-TRANSFER TRACKING
+// ============================================
+// Each landlord gets a private address (<token>@in.praedium.pro). They
+// forward their Interac deposit notification emails to it; Resend receives
+// them and calls the webhook below. Praedium reads the sender and amount,
+// matches the tenant and records the rent (with the usual text and
+// receipt). Anything uncertain waits in a "To review" list instead.
+const INBOUND_DOMAIN = (process.env.INBOUND_EMAIL_DOMAIN || 'in.praedium.pro').toLowerCase();
+
+// Resend signs webhooks the Svix way: HMAC-SHA256 of "id.timestamp.body"
+// with the base64 secret after "whsec_".
+function verifyResendWebhook(rawBody, headers) {
+  const secret = process.env.RESEND_INBOUND_WEBHOOK_SECRET || '';
+  const id = headers['svix-id'];
+  const timestamp = headers['svix-timestamp'];
+  const signatures = headers['svix-signature'];
+  if (!secret || !id || !timestamp || !signatures) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 5 * 60) return false;
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+  const expected = crypto.createHmac('sha256', key).update(`${id}.${timestamp}.${rawBody}`).digest();
+  return String(signatures).split(' ').some((part) => {
+    const sig = part.split(',')[1];
+    if (!sig) return false;
+    const given = Buffer.from(sig, 'base64');
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
+}
+
+async function fetchReceivedEmail(emailId) {
+  const res = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`, {
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}` },
+  });
+  if (!res.ok) throw new Error(`Resend receiving API ${res.status}`);
+  return res.json();
+}
+
+function inboundTokenFrom(addresses) {
+  for (const raw of addresses) {
+    const m = String(raw || '').toLowerCase().match(/([a-z0-9._+-]+)@([a-z0-9.-]+)/);
+    if (m && m[2] === INBOUND_DOMAIN) return m[1].split('+')[0];
+  }
+  return null;
+}
+
+function newInboundToken() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(12);
+  return `pd${Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('')}`;
+}
+
+async function getOrCreateInboundToken(userId) {
+  const { data } = await supabase.from('customers').select('inbound_token').eq('user_id', userId).single();
+  if (data && data.inbound_token) return data.inbound_token;
+  const token = newInboundToken();
+  await supabase.from('customers').update({ inbound_token: token }).eq('user_id', userId);
+  return token;
+}
+
+// Tenants of a landlord with this month's amount still owed.
+async function landlordTenantsForMatching(userId) {
+  const { data: properties } = await supabase.from('properties').select('id, address').eq('user_id', userId);
+  const propertyIds = (properties || []).map((p) => p.id);
+  if (!propertyIds.length) return { tenants: [], propertyById: {} };
+  const propertyById = {};
+  properties.forEach((p) => { propertyById[p.id] = p; });
+  const { data: tenants } = await supabase
+    .from('tenants')
+    .select('id, name, phone, email, unit_label, preferred_language, property_id, rent_amount, etransfer_senders, payment_method_pref')
+    .in('property_id', propertyIds);
+  const today = quebecToday();
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const ids = (tenants || []).map((t) => t.id);
+  const paidBy = {};
+  if (ids.length) {
+    const { data: pays } = await supabase
+      .from('payments').select('tenant_id, amount, status, payment_date').in('tenant_id', ids).gte('payment_date', monthStart);
+    (pays || []).filter((p) => p.status === 'paid').forEach((p) => { paidBy[p.tenant_id] = (paidBy[p.tenant_id] || 0) + (p.amount || 0); });
+  }
+  return {
+    propertyById,
+    tenants: (tenants || []).map((t) => ({ ...t, pending_amount: Math.max((t.rent_amount || 0) - (paidBy[t.id] || 0), 0) })),
+  };
+}
+
+// The landlord already recorded this by hand (same tenant and amount within
+// 4 days)? Then link to it instead of recording rent twice.
+async function findSimilarPayment(tenantId, amount, dateStr) {
+  const from = addDaysStr(dateStr, -4);
+  const to = addDaysStr(dateStr, 4);
+  const { data } = await supabase
+    .from('payments').select('id, payment_date').eq('tenant_id', tenantId).eq('amount', amount)
+    .gte('payment_date', from).lte('payment_date', `${to}T23:59:59`).limit(1);
+  return data && data[0] ? data[0] : null;
+}
+
+app.post('/api/webhooks/resend-inbound', express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : String(req.body || '');
+  if (!verifyResendWebhook(rawBody, req.headers)) return res.status(400).json({ error: 'Invalid signature' });
+  let event;
+  try { event = JSON.parse(rawBody); } catch (_) { return res.status(400).json({ error: 'Bad payload' }); }
+  // Answer Resend right away; the work below doesn't need to hold it.
+  res.json({ received: true });
+  if (!event || event.type !== 'email.received' || !event.data) return;
+
+  try {
+    const d = event.data;
+    const token = inboundTokenFrom([...(d.received_for || []), ...(d.to || []), ...(d.cc || []), ...(d.bcc || [])]);
+    if (!token) return;
+    const { data: landlord } = await supabase
+      .from('customers').select('user_id, email, name, preferred_language').eq('inbound_token', token).single();
+    if (!landlord) return;
+
+    const email = await fetchReceivedEmail(d.email_id);
+    const headerFrom = (email.headers && email.headers.from) || email.from || d.from || '';
+    const content = { subject: email.subject || d.subject || '', text: email.text || '', html: email.html || '', from: headerFrom };
+
+    // Gmail's "confirm forwarding" email: keep the code to show in Settings.
+    const gmail = parseGmailForwardingConfirmation(content);
+    if (gmail) {
+      await supabase.from('customers').update({
+        gmail_forward_code: gmail.code, gmail_forward_link: gmail.link, gmail_forward_at: new Date(),
+      }).eq('user_id', landlord.user_id);
+      return;
+    }
+
+    const parsed = parseInteracEmail(content);
+    if (!parsed) return;
+    await supabase.from('customers').update({ last_interac_email_at: new Date(), etransfer_health_warned_at: null }).eq('user_id', landlord.user_id);
+
+    const { data: seen } = await supabase.from('etransfer_inbox').select('id').eq('email_id', d.email_id).limit(1);
+    if (seen && seen.length) return;
+    if (parsed.reference) {
+      const { data: dup } = await supabase.from('etransfer_inbox').select('id')
+        .eq('user_id', landlord.user_id).eq('reference', parsed.reference).limit(1);
+      if (dup && dup.length) return;
+    }
+
+    const auth = email.authentication || {};
+    // DMARC pass = the email really comes from Interac's domain (its DKIM
+    // signature survives Gmail/Outlook auto-forwarding). Anything else is
+    // never recorded automatically; it waits in "To review".
+    const authentic = parsed.fromInterac && auth.dmarc === 'pass';
+    const { tenants, propertyById } = await landlordTenantsForMatching(landlord.user_id);
+    const match = matchTenant(parsed, tenants);
+    const tenant = match.tenantId ? tenants.find((t) => t.id === match.tenantId) : null;
+    const unusual = tenant && tenant.rent_amount && parsed.amount > tenant.rent_amount * 1.5;
+
+    let reason = null;
+    if (!authentic) reason = 'not_verified';
+    else if (!parsed.deposited) reason = 'not_deposited';
+    else if (match.confidence !== 'high') reason = match.reason;
+    else if (unusual) reason = 'unusual_amount';
+
+    const row = {
+      user_id: landlord.user_id,
+      email_id: d.email_id,
+      received_at: new Date(),
+      sender_name: parsed.sender,
+      amount: parsed.amount,
+      message: parsed.message,
+      reference: parsed.reference,
+      subject: content.subject.slice(0, 300),
+      tenant_id: tenant ? tenant.id : null,
+      status: 'review',
+      reason,
+    };
+
+    if (!reason && tenant) {
+      const today = quebecToday();
+      const existing = await findSimilarPayment(tenant.id, parsed.amount, today);
+      if (existing) {
+        Object.assign(row, { status: 'matched', reason: 'already_recorded', payment_id: String(existing.id) });
+      } else {
+        const result = await recordRentPayment({
+          tenantId: tenant.id,
+          tenantData: tenant,
+          property: { user_id: landlord.user_id, address: (propertyById[tenant.property_id] || {}).address },
+          amount: parsed.amount,
+          paymentDate: today,
+          paymentMethod: 'e-transfer',
+          source: 'etransfer_auto',
+          interacReference: parsed.reference,
+        });
+        if (result.error) {
+          row.reason = 'record_failed';
+        } else {
+          Object.assign(row, { status: 'matched', payment_id: String(result.payment.id) });
+        }
+      }
+    }
+
+    await supabase.from('etransfer_inbox').insert([row]);
+
+    if (row.status === 'review' && landlord.email) {
+      const lang = landlord.preferred_language === 'fr' ? 'fr' : 'en';
+      const amountText = formatCentsCAD(parsed.amount, lang);
+      const subject = lang === 'fr' ? `Virement Interac à vérifier : ${amountText} de ${parsed.sender}` : `e-Transfer to review: ${amountText} from ${parsed.sender}`;
+      const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${lang === 'fr' ? `Nous avons reçu un virement Interac de <strong>${escapeHtml(parsed.sender)}</strong> (${amountText}), mais nous ne sommes pas certains à quel locataire il correspond.` : `We received an Interac e-Transfer from <strong>${escapeHtml(parsed.sender)}</strong> (${amountText}), but we're not sure which tenant it's from.`}</p>
+<p><a href="https://app.praedium.pro/properties?review=etransfers" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Associer le paiement' : 'Match the payment'}</a></p>
+</div>`;
+      sendEmail(landlord.email, subject, html).catch((e) => console.error('Review email failed:', e.message));
+    }
+  } catch (error) {
+    console.error('Inbound e-Transfer processing failed:', error);
+  }
+});
+
+// Landlord: tracking setup and payment instructions shown to tenants.
+app.get('/api/etransfer/settings', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const token = await getOrCreateInboundToken(req.user.id);
+    const { data: c } = await supabase
+      .from('customers')
+      .select('email, etransfer_email, cheque_payable_to, last_interac_email_at, gmail_forward_code, gmail_forward_link, gmail_forward_at')
+      .eq('user_id', req.user.id).single();
+    const { count } = await supabase
+      .from('etransfer_inbox').select('id', { count: 'exact', head: true }).eq('user_id', req.user.id).eq('status', 'review');
+    res.json({
+      success: true,
+      inbound_address: `${token}@${INBOUND_DOMAIN}`,
+      etransfer_email: (c && c.etransfer_email) || '',
+      account_email: (c && c.email) || req.user.email,
+      cheque_payable_to: (c && c.cheque_payable_to) || '',
+      last_interac_email_at: c ? c.last_interac_email_at : null,
+      gmail_forward: c && c.gmail_forward_code ? { code: c.gmail_forward_code, link: c.gmail_forward_link, at: c.gmail_forward_at } : null,
+      review_count: count || 0,
+    });
+  } catch (error) {
+    console.error('e-Transfer settings failed:', error);
+    res.status(500).json({ error: 'Could not load e-Transfer settings. The database update for e-Transfer tracking may not be applied yet.' });
+  }
+});
+
+app.put('/api/etransfer/settings', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const { etransfer_email, cheque_payable_to } = req.body || {};
+    const updates = {};
+    if (etransfer_email !== undefined) {
+      const e = String(etransfer_email || '').trim().slice(0, 200);
+      if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return res.status(400).json({ error: 'Enter a valid email address.' });
+      updates.etransfer_email = e || null;
+    }
+    if (cheque_payable_to !== undefined) updates.cheque_payable_to = String(cheque_payable_to || '').trim().slice(0, 120) || null;
+    const { error } = await supabase.from('customers').update(updates).eq('user_id', req.user.id);
+    if (error) return res.status(500).json({ error: 'Could not save.' });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not save.' });
+  }
+});
+
+app.get('/api/etransfer/inbox', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const status = req.query.status === 'all' ? null : 'review';
+    let q = supabase.from('etransfer_inbox').select('*').eq('user_id', req.user.id).order('received_at', { ascending: false }).limit(50);
+    if (status) q = q.eq('status', status);
+    const { data: items, error } = await q;
+    if (error) return res.status(500).json({ error: 'Could not load e-Transfers.' });
+    const { tenants, propertyById } = await landlordTenantsForMatching(req.user.id);
+    res.json({
+      success: true,
+      items: items || [],
+      tenants: tenants.map((t) => ({
+        id: t.id, name: t.name, unit_label: t.unit_label, rent_amount: t.rent_amount, pending_amount: t.pending_amount,
+        address: (propertyById[t.property_id] || {}).address || null,
+      })),
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not load e-Transfers.' });
+  }
+});
+
+async function inboxItemFor(req) {
+  const { data } = await supabase.from('etransfer_inbox').select('*').eq('id', req.params.id).eq('user_id', req.user.id).single();
+  return data;
+}
+
+// Match an e-Transfer to a tenant: records the payment (text + receipt) and,
+// if asked, remembers the sender name for next time.
+app.post('/api/etransfer/inbox/:id/match', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const item = await inboxItemFor(req);
+    if (!item) return res.status(404).json({ error: 'e-Transfer not found.' });
+    if (item.status !== 'review') return res.status(409).json({ error: 'This e-Transfer was already handled.' });
+    const { tenant_id, remember_sender, send_receipt } = req.body || {};
+    const check = await assertManagesTenant(req, tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    const tenant = check.tenant;
+
+    const receivedDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(item.received_at));
+    const result = await recordRentPayment({
+      tenantId: tenant.id,
+      tenantData: tenant,
+      property: { user_id: check.property.user_id, address: check.property.address },
+      amount: item.amount,
+      paymentDate: receivedDay,
+      paymentMethod: 'e-transfer',
+      sendReceipt: send_receipt !== false,
+      source: 'etransfer_review',
+      interacReference: item.reference,
+    });
+    if (result.error) return res.status(400).json({ error: result.error });
+
+    await supabase.from('etransfer_inbox').update({ status: 'matched', tenant_id: tenant.id, payment_id: String(result.payment.id) }).eq('id', item.id);
+    if (remember_sender && item.sender_name) {
+      const senders = Array.from(new Set([...(tenant.etransfer_senders || []), item.sender_name]));
+      if (normalizeName(item.sender_name) !== normalizeName(tenant.name)) {
+        await supabase.from('tenants').update({ etransfer_senders: senders }).eq('id', tenant.id);
+      }
+    }
+    res.json({ success: true, receipt: result.receipt });
+  } catch (error) {
+    console.error('e-Transfer match failed:', error);
+    res.status(500).json({ error: 'Could not record this payment.' });
+  }
+});
+
+app.post('/api/etransfer/inbox/:id/ignore', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const item = await inboxItemFor(req);
+    if (!item) return res.status(404).json({ error: 'e-Transfer not found.' });
+    await supabase.from('etransfer_inbox').update({ status: 'ignored' }).eq('id', item.id);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not update.' });
+  }
+});
+
+// Daily: warn a landlord once when tracking that used to work has gone
+// quiet for 35 days (forwarding rule deleted, email changed...).
+async function checkEtransferForwarding() {
+  try {
+    const cutoff = new Date(Date.now() - 35 * 86400000).toISOString();
+    const { data: quiet } = await supabase
+      .from('customers')
+      .select('user_id, email, name, preferred_language, last_interac_email_at')
+      .not('last_interac_email_at', 'is', null)
+      .lt('last_interac_email_at', cutoff)
+      .is('etransfer_health_warned_at', null);
+    for (const c of quiet || []) {
+      if (!c.email) continue;
+      const { tenants } = await landlordTenantsForMatching(c.user_id);
+      if (!tenants.some((t) => t.payment_method_pref === 'etransfer')) continue;
+      const fr = c.preferred_language === 'fr';
+      const subject = fr ? 'Suivi des virements Interac : aucun courriel reçu depuis 35 jours' : 'e-Transfer tracking: no email received in 35 days';
+      const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml((c.name || '').split(' ')[0])},</p>
+<p>${fr ? 'Praedium n’a reçu aucun avis de virement Interac depuis 35 jours. Si vos locataires paient toujours par virement, votre règle de transfert de courriels a peut-être été désactivée.' : 'Praedium hasn’t received an Interac deposit email in 35 days. If your tenants still pay by e-Transfer, your email forwarding rule may have stopped.'}</p>
+<p><a href="https://app.praedium.pro/settings" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Vérifier le transfert' : 'Check forwarding'}</a></p>
+</div>`;
+      try {
+        await sendEmail(c.email, subject, html);
+        await supabase.from('customers').update({ etransfer_health_warned_at: new Date() }).eq('user_id', c.user_id);
+      } catch (e) {
+        console.error('Forwarding check email failed:', e.message);
+      }
+    }
+  } catch (err) {
+    console.error('checkEtransferForwarding failed:', err.message);
+  }
+}
+
+if (process.env.NODE_ENV !== 'test') {
+  cron.schedule('40 10 * * *', checkEtransferForwarding);
+}
+
+
 
 // Upload errors (e.g. a file over the multer size limit) are thrown by
 // the upload.single(...) middleware before a route's own try/catch runs,
@@ -5574,3 +5971,4 @@ if (require.main === module) {
 }
 
 module.exports = app;
+module.exports.__test = { verifyResendWebhook, inboundTokenFrom };
