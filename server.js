@@ -333,12 +333,16 @@ async function getAuthenticatedUser(req) {
 }
 
 // Express middleware: requires a valid session, attaches req.user.
+// A team member (see features/team.js) is switched to the account owner's
+// id here, so every route below works on the owner's data for them.
 async function requireAuth(req, res, next) {
   const user = await getAuthenticatedUser(req);
   if (!user) {
     return res.status(401).json({ error: 'Missing or invalid session' });
   }
   req.user = user;
+  const refused = await teamAccess.apply(req, user);
+  if (refused) return res.status(refused[0]).json({ error: refused[1], code: 'team_restricted' });
   next();
 }
 
@@ -431,6 +435,12 @@ async function requireTenantAuth(req, res, next) {
   req.tenant = tenant;
   next();
 }
+
+// Team members: resolves a teammate's login to the account owner (used by
+// requireAuth above). Its account routes must come before server.js's own.
+const teamFeature = require('./features/team');
+const teamAccess = teamFeature.createTeamAccess(supabase);
+teamFeature.registerEarly(app, { supabase, requireAuth });
 
 // ============================================
 // AUTHENTICATION ROUTES
@@ -884,6 +894,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
       lowest_rent_disclosed_amount, lowest_rent_disclosure_note,
       is_month_to_month, planned_rent_change_date, rent_due_day, payment_method_pref,
     } = req.body;
+    const tenantLanguage = ['en', 'fr'].includes(req.body.preferred_language) ? req.body.preferred_language : null;
 
     if (!property_id || !name || !phone) {
       return res.status(400).json({ error: 'property_id, name, and phone are required' });
@@ -919,6 +930,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
           lowest_rent_disclosure_note: lowest_rent_disclosure_note || null,
           ...(payment_method_pref !== undefined ? { payment_method_pref: toPaymentPref(payment_method_pref) } : {}),
           ...(req.body.auto_confirm_declarations !== undefined ? { auto_confirm_declarations: !!req.body.auto_confirm_declarations } : {}),
+          ...(tenantLanguage ? { preferred_language: tenantLanguage } : {}),
           is_month_to_month: !!is_month_to_month,
           planned_rent_change_date: toNullableDate(planned_rent_change_date),
           rent_due_day: toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date),
@@ -936,7 +948,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
     // Lease-signed automation: fire a welcome SMS as soon as a tenant/lease
     // is created. Best-effort -- a failed text never fails tenant creation.
     try {
-      const welcomeMessage = await generateWelcomeMessage(newTenant.name, property.address, newTenant.unit_label);
+      const welcomeMessage = await generateWelcomeMessage(newTenant.name, property.address, newTenant.unit_label, newTenant.preferred_language);
       await sendSMS(newTenant.phone, welcomeMessage, property.user_id);
     } catch (smsError) {
       console.error('Welcome SMS failed:', smsError);
@@ -1012,6 +1024,7 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
     }
     if (payment_method_pref !== undefined) updates.payment_method_pref = toPaymentPref(payment_method_pref);
     if (req.body.auto_confirm_declarations !== undefined) updates.auto_confirm_declarations = !!req.body.auto_confirm_declarations;
+    if (['en', 'fr'].includes(req.body.preferred_language)) updates.preferred_language = req.body.preferred_language;
 
     const { data, error } = await supabase
       .from('tenants')
@@ -2285,7 +2298,12 @@ async function inviteTenantToPortal(tenant) {
 
   const { data: inviteData, error: inviteError } = await supabase.auth.admin.inviteUserByEmail(
     tenant.email,
-    { redirectTo: `${frontendUrl}/tenant/set-password` }
+    {
+      redirectTo: `${frontendUrl}/tenant/set-password`,
+      // Lets the Supabase "Invite user" email template show French or
+      // English: {{ if eq .Data.preferred_language "fr" }}…{{ else }}…{{ end }}
+      data: { preferred_language: tenant.preferred_language === 'fr' ? 'fr' : 'en', role: 'tenant' },
+    }
   );
 
   if (inviteError) {
@@ -2615,6 +2633,9 @@ app.put('/api/maintenance/:request_id', requireAuth, requireActiveBilling, async
     const updates = { status, updated_at: new Date() };
     if (vendorIdProvided) updates.vendor_id = vendor_id || null;
 
+    const { data: before } = await supabase
+      .from('maintenance_requests').select('status, title, tenant_id').eq('id', request_id).single();
+
     const { data, error } = await supabase
       .from('maintenance_requests')
       .update(updates)
@@ -2623,6 +2644,26 @@ app.put('/api/maintenance/:request_id', requireAuth, requireActiveBilling, async
 
     if (error) {
       return res.status(400).json({ error: error.message });
+    }
+
+    // Let the tenant know when work starts or is done, in their language.
+    if (before && before.tenant_id && before.status !== status && status !== 'open') {
+      try {
+        const { data: t } = await supabase.from('tenants').select('name, email, preferred_language').eq('id', before.tenant_id).single();
+        if (t && t.email) {
+          const fr = t.preferred_language === 'fr';
+          const title = escapeHtml(before.title || '');
+          const subject = status === 'resolved'
+            ? (fr ? 'Votre demande d’entretien est réglée' : 'Your maintenance request is resolved')
+            : (fr ? 'Votre demande d’entretien est en cours' : 'Your maintenance request is in progress');
+          const body = status === 'resolved'
+            ? (fr ? `Votre demande « ${title} » a été marquée comme réglée. Si le problème persiste, vous pouvez faire une nouvelle demande dans votre portail.` : `Your request “${title}” was marked as resolved. If the problem is still there, you can send a new request from your portal.`)
+            : (fr ? `Votre locateur s’occupe de votre demande « ${title} ».` : `Your landlord is working on your request “${title}”.`);
+          await sendEmail(t.email, subject, `<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml((t.name || '').split(' ')[0])},</p><p>${body}</p>`);
+        }
+      } catch (e) {
+        console.error('Maintenance status email failed:', e.message);
+      }
     }
 
     res.json({ success: true, request: data[0] });
@@ -4271,12 +4312,14 @@ function extractClaudeText(response) {
 // protects people who were actually told it's available -- so every
 // outbound, tenant/landlord-facing SMS gets this appended.
 const SMS_FOOTER = ' - Praedium. Reply STOP to opt out.';
-function withSmsFooter(message) {
+const SMS_FOOTER_FR = ' - Praedium. Répondez STOP pour vous désabonner.';
+function withSmsFooter(message, lang) {
   if (!message) return message;
-  return message.includes('STOP') ? message : `${message}${SMS_FOOTER}`;
+  return message.includes('STOP') ? message : `${message}${lang === 'fr' ? SMS_FOOTER_FR : SMS_FOOTER}`;
 }
 
-async function generateWelcomeMessage(tenantName, propertyAddress, unitLabel) {
+async function generateWelcomeMessage(tenantName, propertyAddress, unitLabel, lang) {
+  const fr = lang === 'fr';
   const message = await anthropic.messages.create({
     model: 'claude-opus-5',
     // claude-opus-5 reasons adaptively by default, and that reasoning counts
@@ -4290,12 +4333,12 @@ async function generateWelcomeMessage(tenantName, propertyAddress, unitLabel) {
     messages: [
       {
         role: 'user',
-        content: `Write a brief, friendly SMS welcome message (under 160 characters) to a new tenant whose lease was just created. Tenant name: ${tenantName}. Property: ${propertyAddress || 'their new home'}${unitLabel ? `, unit ${unitLabel}` : ''}. Be warm and professional, and mention they can submit maintenance requests and will get rent reminders through the tenant portal.`
+        content: `Write a brief, friendly SMS welcome message (under 160 characters) to a new tenant whose lease was just created. Tenant name: ${tenantName}. Property: ${propertyAddress || 'their new home'}${unitLabel ? `, unit ${unitLabel}` : ''}. Be warm and professional, and mention they can submit maintenance requests and will get rent reminders through the tenant portal.${fr ? ' Write it in Quebec French (use "logement", "locataire", "portail locataire").' : ''} Reply with the message text only.`
       }
     ]
   });
 
-  return withSmsFooter(extractClaudeText(message));
+  return withSmsFooter(extractClaudeText(message).trim(), lang);
 }
 
 async function generateLandlordWelcomeMessage(landlordName) {
@@ -4333,7 +4376,7 @@ async function generatePaymentConfirmationMessage(tenantName, amountText, lang =
     ]
   });
 
-  return withSmsFooter(extractClaudeText(message));
+  return withSmsFooter(extractClaudeText(message).trim(), lang);
 }
 
 // Twilio requires E.164 format (+1XXXXXXXXXX) for the "to" number. The
@@ -4649,7 +4692,7 @@ async function sendDueRentReminders() {
   try {
     const { data: tenants, error } = await supabase
       .from('tenants')
-      .select('id, name, phone, rent_amount, lease_start_date, rent_due_day, property_id')
+      .select('id, name, phone, rent_amount, lease_start_date, rent_due_day, property_id, preferred_language')
       .or('rent_due_day.not.is.null,lease_start_date.not.is.null')
       .not('phone', 'is', null);
     if (error) {
@@ -4719,10 +4762,15 @@ async function sendDueRentReminders() {
     for (const { tenant, isUpcoming } of candidates) {
       if (paidTenantIds.has(tenant.id)) continue;
 
-      const rentDollars = ((tenant.rent_amount || 0) / 100).toFixed(2);
-      const message = withSmsFooter(isUpcoming
-        ? `Hi ${tenant.name}, friendly reminder that your rent of $${rentDollars} is due in 3 days.`
-        : `Hi ${tenant.name}, your rent of $${rentDollars} was due a couple days ago. Please arrange payment as soon as you can.`);
+      const lang = tenant.preferred_language === 'fr' ? 'fr' : 'en';
+      const rentText = formatCentsCAD(tenant.rent_amount || 0, lang);
+      const message = withSmsFooter(lang === 'fr'
+        ? (isUpcoming
+          ? `Bonjour ${tenant.name}, petit rappel : votre loyer de ${rentText} est dû dans 3 jours.`
+          : `Bonjour ${tenant.name}, votre loyer de ${rentText} était dû il y a quelques jours. Merci de faire le paiement dès que possible.`)
+        : (isUpcoming
+          ? `Hi ${tenant.name}, friendly reminder that your rent of ${rentText} is due in 3 days.`
+          : `Hi ${tenant.name}, your rent of ${rentText} was due a couple days ago. Please arrange payment as soon as you can.`), lang);
 
       try {
         const ownerId = ownerByPropertyId[tenant.property_id] || null;
@@ -5194,6 +5242,25 @@ app.get('/api/account/export', requireAuth, async (req, res) => {
       vendors: vendorsRes.data || [],
       sms_history: smsRes.data || []
     };
+
+    // Newer features. A table that doesn't exist yet just comes back empty.
+    const extra = async (table, select = '*', col = 'user_id') => {
+      try {
+        const { data } = await supabase.from(table).select(select).eq(col, req.user.id);
+        return data || [];
+      } catch (_) {
+        return [];
+      }
+    };
+    Object.assign(payload, {
+      listings: await extra('listings'),
+      rental_applications: await extra('applications'),
+      inspections: await extra('inspections'),
+      mileage_trips: await extra('mileage_trips'),
+      owners: await extra('owners', 'id, name, company, email, phone, management_fee_pct, notes, created_at'),
+      owner_payouts: await extra('owner_payouts'),
+      team_members: await extra('team_members', 'email, name, role, status, invited_at, accepted_at', 'owner_user_id'),
+    });
 
     const filename = `praedium-account-export-${new Date().toISOString().slice(0, 10)}.json`;
     res.setHeader('Content-Type', 'application/json');
@@ -6166,6 +6233,21 @@ app.post('/api/declarations/:id/reject', requireAuth, requireActiveBilling, asyn
 });
 
 
+
+// ============================================
+// FEATURE MODULES (features/*.js)
+// ============================================
+// Newer features live in their own files. They get the shared helpers they
+// need through this context object, and register their routes here so they
+// stay ahead of the error handler below.
+require('./features')(app, {
+  supabase, anthropic, cron, rateLimit, aiLimiter,
+  requireAuth, requireActiveBilling, requireTenantAuth, assertManagesTenant, getAuthenticatedUser,
+  upload, uploadImage, DOCUMENTS_BUCKET,
+  sendEmail, sendSMS, escapeHtml, formatCentsCAD, formatLongDate, addDaysStr, addMonthsStr, quebecToday,
+  extractClaudeText, extractJson, getLandlordDisplayName, getLandlordSignature, isPngDataUrl,
+  ADMIN_EMAILS, AI_MODEL, recordRentPayment, teamAccess,
+});
 
 // Upload errors (e.g. a file over the multer size limit) are thrown by
 // the upload.single(...) middleware before a route's own try/catch runs,
