@@ -918,6 +918,7 @@ app.post('/api/tenants', requireAuth, requireActiveBilling, async (req, res) => 
           lowest_rent_disclosed_amount: lowest_rent_disclosed_amount || null,
           lowest_rent_disclosure_note: lowest_rent_disclosure_note || null,
           ...(payment_method_pref !== undefined ? { payment_method_pref: toPaymentPref(payment_method_pref) } : {}),
+          ...(req.body.auto_confirm_declarations !== undefined ? { auto_confirm_declarations: !!req.body.auto_confirm_declarations } : {}),
           is_month_to_month: !!is_month_to_month,
           planned_rent_change_date: toNullableDate(planned_rent_change_date),
           rent_due_day: toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date),
@@ -1010,6 +1011,7 @@ app.put('/api/tenants/:tenant_id', requireAuth, requireActiveBilling, async (req
       updates.rent_due_day = toRentDueDay(rent_due_day) ?? dayFromDateString(lease_start_date);
     }
     if (payment_method_pref !== undefined) updates.payment_method_pref = toPaymentPref(payment_method_pref);
+    if (req.body.auto_confirm_declarations !== undefined) updates.auto_confirm_declarations = !!req.body.auto_confirm_declarations;
 
     const { data, error } = await supabase
       .from('tenants')
@@ -1158,6 +1160,7 @@ app.post('/api/payments/mark-paid', requireAuth, requireActiveBilling, async (re
       sendReceipt: send_receipt !== false,
     });
     if (result.error) return res.status(400).json({ error: result.error });
+    await resolveDeclarationsFor(tenant_id, amount, result.payment.id);
 
     res.json({ success: true, payment: result.payment, message: result.message, receipt: result.receipt });
   } catch (error) {
@@ -2366,6 +2369,8 @@ app.get('/api/tenant-portal/me', requireTenantAuth, async (req, res) => {
       method: req.tenant.payment_method_pref || null,
       etransfer_email: (payTo && (payTo.etransfer_email || payTo.email)) || null,
       cheque_payable_to: (payTo && payTo.cheque_payable_to) || landlordName,
+      payment_code: await getOrCreatePaymentCode(req.tenant),
+      declarations: await recentDeclarations(req.tenant.id),
     };
     res.json({ success: true, tenant, property, landlord_name: landlordName, landlord_signature: landlordSignature, payment_info: paymentInfo });
   } catch (error) {
@@ -5763,6 +5768,7 @@ app.post('/api/webhooks/resend-inbound', express.raw({ type: '*/*', limit: '1mb'
           row.reason = 'record_failed';
         } else {
           Object.assign(row, { status: 'matched', payment_id: String(result.payment.id) });
+          await resolveDeclarationsFor(tenant.id, parsed.amount, result.payment.id);
         }
       }
     }
@@ -5942,6 +5948,222 @@ async function checkEtransferForwarding() {
 if (process.env.NODE_ENV !== 'test') {
   cron.schedule('40 10 * * *', checkEtransferForwarding);
 }
+
+// ============================================
+// PAYMENTS DECLARED BY TENANTS ("I sent my e-Transfer")
+// ============================================
+// Works with no setup at all: the tenant says they paid, the landlord
+// confirms in one tap (or a trusted tenant's declarations are confirmed
+// automatically). Confirming records the payment with the usual text and
+// receipt. Each lease also gets a payment code for the e-Transfer message.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+async function getOrCreatePaymentCode(tenant) {
+  if (tenant.payment_code) return tenant.payment_code;
+  for (let i = 0; i < 5; i += 1) {
+    const code = `PD-${Array.from(crypto.randomBytes(5), (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('')}`;
+    const { error } = await supabase.from('tenants').update({ payment_code: code }).eq('id', tenant.id).is('payment_code', null);
+    if (!error) {
+      const { data } = await supabase.from('tenants').select('payment_code').eq('id', tenant.id).single();
+      return (data && data.payment_code) || code;
+    }
+  }
+  return null;
+}
+
+async function recentDeclarations(tenantId) {
+  const { data } = await supabase
+    .from('payment_declarations')
+    .select('id, amount, sent_date, method, note, status, created_at, resolved_at')
+    .eq('tenant_id', String(tenantId))
+    .order('created_at', { ascending: false })
+    .limit(5);
+  return data || [];
+}
+
+// A payment was recorded another way (landlord, e-Transfer email): close the
+// matching pending declaration so nothing is recorded twice.
+async function resolveDeclarationsFor(tenantId, amount, paymentId) {
+  try {
+    const { data } = await supabase
+      .from('payment_declarations').select('id').eq('tenant_id', String(tenantId)).eq('status', 'pending').eq('amount', amount)
+      .order('created_at', { ascending: true }).limit(1);
+    if (data && data[0]) {
+      await supabase.from('payment_declarations')
+        .update({ status: 'confirmed', payment_id: String(paymentId), resolved_at: new Date() }).eq('id', data[0].id);
+    }
+  } catch (_) { /* best effort */ }
+}
+
+const DECLARE_METHODS = ['e-transfer', 'cheque', 'cash', 'other'];
+
+app.post('/api/tenant-portal/declare-payment', requireTenantAuth, async (req, res) => {
+  try {
+    const t = req.tenant;
+    const amount = Math.round(Number(req.body && req.body.amount));
+    const sentDate = isDateStr(req.body && req.body.sent_date) ? req.body.sent_date : quebecToday();
+    const method = DECLARE_METHODS.includes(req.body && req.body.method) ? req.body.method : 'e-transfer';
+    const note = String((req.body && req.body.note) || '').trim().slice(0, 300) || null;
+    if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Enter the amount you sent.' });
+    if (t.rent_amount && amount > t.rent_amount * 3) return res.status(400).json({ error: 'That amount is much higher than your rent. Check it and try again.' });
+    const today = quebecToday();
+    if (sentDate > today) return res.status(400).json({ error: 'The date can’t be in the future.' });
+    if (sentDate < addDaysStr(today, -45)) return res.status(400).json({ error: 'For a payment older than 45 days, contact your landlord.' });
+
+    const { data: dup } = await supabase
+      .from('payment_declarations').select('id').eq('tenant_id', String(t.id)).eq('status', 'pending').eq('amount', amount).limit(1);
+    if (dup && dup.length) return res.status(409).json({ error: 'You already told your landlord about this payment. It’s waiting for confirmation.' });
+
+    const { data: property } = await supabase.from('properties').select('user_id, address').eq('id', t.property_id).single();
+    if (!property) return res.status(404).json({ error: 'Property not found' });
+
+    const { data: decl, error } = await supabase
+      .from('payment_declarations')
+      .insert([{ tenant_id: String(t.id), user_id: property.user_id, amount, sent_date: sentDate, method, note, status: 'pending' }])
+      .select('*').single();
+    if (error) {
+      console.error('Declare payment failed:', error.message);
+      return res.status(500).json({ error: 'Could not send this to your landlord. Try again in a moment.' });
+    }
+
+    // Trusted tenant: record it right away (text + receipt as usual).
+    if (t.auto_confirm_declarations) {
+      const existing = await findSimilarPayment(t.id, amount, sentDate);
+      let paymentId = existing ? existing.id : null;
+      if (!existing) {
+        const result = await recordRentPayment({
+          tenantId: t.id, tenantData: t, property, amount, paymentDate: sentDate,
+          paymentMethod: method, source: 'tenant_declared',
+        });
+        if (!result.error) paymentId = result.payment.id;
+      }
+      if (paymentId) {
+        await supabase.from('payment_declarations').update({ status: 'confirmed', payment_id: String(paymentId), resolved_at: new Date() }).eq('id', decl.id);
+        return res.json({ success: true, status: 'confirmed', declarations: await recentDeclarations(t.id) });
+      }
+    }
+
+    // Otherwise tell the landlord.
+    try {
+      const { data: landlord } = await supabase.from('customers').select('email, name, preferred_language').eq('user_id', property.user_id).single();
+      if (landlord && landlord.email) {
+        const lang = landlord.preferred_language === 'fr' ? 'fr' : 'en';
+        const amountText = formatCentsCAD(amount, lang);
+        const methodText = { en: { 'e-transfer': 'an Interac e-Transfer', cheque: 'a cheque', cash: 'cash', other: 'a payment' }, fr: { 'e-transfer': 'un virement Interac', cheque: 'un chèque', cash: 'un paiement comptant', other: 'un paiement' } }[lang][method];
+        const subject = lang === 'fr' ? `${t.name} dit avoir payé ${amountText}` : `${t.name} says they paid ${amountText}`;
+        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((landlord.name || '').split(' ')[0])},</p>
+<p>${lang === 'fr'
+    ? `<strong>${escapeHtml(t.name)}</strong> indique vous avoir envoyé ${methodText} de <strong>${amountText}</strong> le ${formatLongDate(sentDate, 'fr')}.`
+    : `<strong>${escapeHtml(t.name)}</strong> says they sent you ${methodText} of <strong>${amountText}</strong> on ${formatLongDate(sentDate, 'en')}.`}</p>
+${note ? `<p style="color:#6b6257">“${escapeHtml(note)}”</p>` : ''}
+<p>${lang === 'fr' ? 'Vérifiez votre compte, puis confirmez en un clic : le paiement est inscrit et le reçu envoyé.' : 'Check your account, then confirm in one click: the payment is recorded and the receipt sent.'}</p>
+<p><a href="https://app.praedium.pro/properties?review=payments" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Confirmer le paiement' : 'Confirm the payment'}</a></p>
+</div>`;
+        await sendEmail(landlord.email, subject, html);
+      }
+    } catch (e) {
+      console.error('Declaration email failed:', e.message);
+    }
+    res.json({ success: true, status: 'pending', declarations: await recentDeclarations(t.id) });
+  } catch (error) {
+    console.error('Declare payment failed:', error);
+    res.status(500).json({ error: 'Could not send this to your landlord.' });
+  }
+});
+
+// Landlord: payments tenants say they made, waiting for confirmation.
+app.get('/api/declarations', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const { data: items, error } = await supabase
+      .from('payment_declarations').select('*').eq('user_id', req.user.id).eq('status', 'pending')
+      .order('created_at', { ascending: true }).limit(50);
+    if (error) return res.status(500).json({ error: 'Could not load declared payments.' });
+    const ids = [...new Set((items || []).map((d) => d.tenant_id))];
+    const byId = {};
+    if (ids.length) {
+      const { data: tenants } = await supabase.from('tenants').select('id, name, unit_label, property_id, rent_amount').in('id', ids);
+      const propIds = [...new Set((tenants || []).map((t) => t.property_id))];
+      const { data: props } = propIds.length ? await supabase.from('properties').select('id, address').in('id', propIds) : { data: [] };
+      const addr = {};
+      (props || []).forEach((p) => { addr[p.id] = p.address; });
+      (tenants || []).forEach((t) => { byId[String(t.id)] = { ...t, address: addr[t.property_id] || null }; });
+    }
+    res.json({ success: true, items: (items || []).map((d) => ({ ...d, tenant: byId[d.tenant_id] || null })) });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not load declared payments.' });
+  }
+});
+
+async function declarationFor(req) {
+  const { data } = await supabase.from('payment_declarations').select('*').eq('id', req.params.id).eq('user_id', req.user.id).single();
+  return data;
+}
+
+app.post('/api/declarations/:id/confirm', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const d = await declarationFor(req);
+    if (!d) return res.status(404).json({ error: 'Not found.' });
+    if (d.status !== 'pending') return res.status(409).json({ error: 'This payment was already handled.' });
+    const check = await assertManagesTenant(req, d.tenant_id);
+    if (check.error) return res.status(check.error[0]).json({ error: check.error[1] });
+    const amount = Number.isFinite(Number(req.body && req.body.amount)) && Number(req.body.amount) > 0 ? Math.round(Number(req.body.amount)) : d.amount;
+
+    const existing = await findSimilarPayment(d.tenant_id, amount, String(d.sent_date).slice(0, 10));
+    let paymentId = existing ? existing.id : null;
+    let receipt = null;
+    if (!existing) {
+      const result = await recordRentPayment({
+        tenantId: check.tenant.id,
+        tenantData: check.tenant,
+        property: { user_id: check.property.user_id, address: check.property.address },
+        amount,
+        paymentDate: String(d.sent_date).slice(0, 10),
+        paymentMethod: d.method || 'e-transfer',
+        sendReceipt: !(req.body && req.body.send_receipt === false),
+        source: 'tenant_declared',
+      });
+      if (result.error) return res.status(400).json({ error: result.error });
+      paymentId = result.payment.id;
+      receipt = result.receipt;
+    }
+    await supabase.from('payment_declarations').update({ status: 'confirmed', payment_id: String(paymentId), resolved_at: new Date() }).eq('id', d.id);
+    res.json({ success: true, already_recorded: !!existing, receipt });
+  } catch (error) {
+    console.error('Confirm declaration failed:', error);
+    res.status(500).json({ error: 'Could not record this payment.' });
+  }
+});
+
+app.post('/api/declarations/:id/reject', requireAuth, requireActiveBilling, async (req, res) => {
+  try {
+    const d = await declarationFor(req);
+    if (!d) return res.status(404).json({ error: 'Not found.' });
+    if (d.status !== 'pending') return res.status(409).json({ error: 'This payment was already handled.' });
+    await supabase.from('payment_declarations').update({ status: 'rejected', resolved_at: new Date() }).eq('id', d.id);
+    // Let the tenant know, kindly, so they can check with their bank.
+    try {
+      const { data: t } = await supabase.from('tenants').select('name, email, preferred_language').eq('id', d.tenant_id).single();
+      if (t && t.email) {
+        const lang = t.preferred_language === 'fr' ? 'fr' : 'en';
+        const amountText = formatCentsCAD(d.amount, lang);
+        const subject = lang === 'fr' ? 'Votre paiement n’a pas encore été reçu' : 'Your payment hasn’t been received yet';
+        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
+<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((t.name || '').split(' ')[0])},</p>
+<p>${lang === 'fr'
+    ? `Votre locateur n’a pas encore reçu le paiement de ${amountText} que vous avez indiqué avoir envoyé le ${formatLongDate(String(d.sent_date).slice(0, 10), 'fr')}. Vérifiez auprès de votre banque que le virement a bien été envoyé à la bonne adresse, ou contactez votre locateur.`
+    : `Your landlord hasn’t received the ${amountText} payment you said you sent on ${formatLongDate(String(d.sent_date).slice(0, 10), 'en')} yet. Check with your bank that it went to the right address, or contact your landlord.`}</p>
+</div>`;
+        await sendEmail(t.email, subject, html);
+      }
+    } catch (e) {
+      console.error('Rejection email failed:', e.message);
+    }
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not update.' });
+  }
+});
 
 
 
