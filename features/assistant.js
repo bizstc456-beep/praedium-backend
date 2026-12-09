@@ -122,17 +122,32 @@ module.exports = function registerAssistant(app, ctx) {
         else merged.push({ ...m });
       });
 
-      const response = await anthropic.messages.create({
+      // The model reasons before it answers, and that reasoning counts
+      // against max_tokens: with a whole portfolio in the prompt, a small
+      // budget can run out before any answer text is written. Give it room,
+      // and if it still comes back without text, ask once more.
+      const ask = () => anthropic.messages.create({
         model: AI_MODEL,
-        max_tokens: 1500,
+        max_tokens: 8000,
         system: SYSTEM,
         output_config: { effort: 'low' },
         messages: merged,
       });
+      let response = await ask();
+      const hasText = (r) => (r.content || []).some((b) => b.type === 'text' && b.text && b.text.trim());
+      if (!hasText(response)) {
+        console.error('Assistant returned no text (stop_reason:', response.stop_reason, ') - retrying once');
+        response = await ask();
+      }
       res.json({ success: true, answer: extractClaudeText(response).trim() });
     } catch (error) {
-      console.error('Assistant failed:', error);
-      res.status(500).json({ error: 'The assistant couldn’t answer right now. Try again in a moment.' });
+      console.error('Assistant failed:', error && error.status, error && error.message, error);
+      const lang = /[àâçéèêëîïôûùüÿœ]|\b(qui|quel|quels|combien|mon|mes|loyer)\b/i.test(String((req.body && req.body.question) || '')) ? 'fr' : 'en';
+      res.status(500).json({
+        error: lang === 'fr'
+          ? 'L’assistant n’a pas pu répondre pour le moment. Réessayez dans un instant.'
+          : 'The assistant couldn’t answer right now. Try again in a moment.',
+      });
     }
   });
 };
