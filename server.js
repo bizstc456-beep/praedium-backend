@@ -495,6 +495,27 @@ function isLikelySelfReferral(newEmail, referrerEmail) {
   return a.domain === b.domain && !PUBLIC_EMAIL_DOMAINS.has(a.domain);
 }
 
+// Where a new signup came from: the "How did you hear about us?" answer
+// plus the first-touch campaign data the app saw (UTM tags, ad click ids,
+// referrer, landing page). Everything is whitelisted and trimmed; unknown
+// keys are dropped. Returns null when there is nothing to save.
+const HEARD_ABOUT_OPTIONS = ['google', 'facebook', 'instagram', 'linkedin', 'video', 'word_of_mouth', 'professional', 'podcast_event', 'ai_assistant', 'ad', 'other'];
+const ATTRIBUTION_KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'gclid', 'fbclid', 'referrer', 'landing_page', 'first_seen_at'];
+function cleanAcquisition(body) {
+  const out = {};
+  const heard = typeof body.heard_about === 'string' ? body.heard_about.trim() : '';
+  if (HEARD_ABOUT_OPTIONS.includes(heard)) out.heard_about = heard;
+  const detail = typeof body.heard_about_detail === 'string' ? body.heard_about_detail.trim().slice(0, 200) : '';
+  if (detail) out.heard_about_detail = detail;
+  const raw = body.attribution && typeof body.attribution === 'object' ? body.attribution : {};
+  const attribution = {};
+  ATTRIBUTION_KEYS.forEach((k) => {
+    if (typeof raw[k] === 'string' && raw[k].trim()) attribution[k] = raw[k].trim().slice(0, 300);
+  });
+  if (Object.keys(attribution).length) out.attribution = attribution;
+  return Object.keys(out).length ? out : null;
+}
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { email, password, name, phone, referred_by_code } = req.body;
@@ -608,6 +629,15 @@ app.post('/api/auth/register', async (req, res) => {
         });
       }
       return res.status(500).json({ error: 'Something went wrong creating your account. Please try again.' });
+    }
+
+    // Signup source, saved in a separate step so that a database without
+    // the new columns yet (sql/marketing_attribution.sql not run) can never
+    // block an account from being created.
+    const acquisition = cleanAcquisition(req.body || {});
+    if (acquisition) {
+      const { error: acqError } = await supabase.from('customers').update(acquisition).eq('user_id', authData.user.id);
+      if (acqError) console.error('Register: signup source not saved (has sql/marketing_attribution.sql been run?):', acqError.message);
     }
 
     // Onboarding automation: welcome the new landlord by text as soon as
@@ -5022,6 +5052,47 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
       }
     });
 
+    // ---- Where signups come from ----
+    // Read separately so the dashboard still loads before
+    // sql/marketing_attribution.sql has been run.
+    let acquisition = null;
+    const sourceByUser = {};
+    {
+      const { data: sourceRows, error: sourceError } = await supabase
+        .from('customers')
+        .select('user_id, subscription_status, heard_about, heard_about_detail, attribution');
+      if (sourceError) {
+        console.warn('Admin stats: signup sources unavailable:', sourceError.message);
+      } else {
+        const bySource = {};
+        const byCampaign = {};
+        (sourceRows || []).forEach((r) => {
+          const key = r.heard_about || 'unknown';
+          const paying = r.subscription_status === 'active' || r.subscription_status === 'trialing';
+          bySource[key] = bySource[key] || { source: key, signups: 0, paying: 0 };
+          bySource[key].signups += 1;
+          if (paying) bySource[key].paying += 1;
+          const a = r.attribution || {};
+          if (a.utm_source || a.utm_campaign) {
+            const ck = [a.utm_source || '?', a.utm_campaign || '?'].join(' / ');
+            byCampaign[ck] = byCampaign[ck] || { campaign: ck, signups: 0, paying: 0 };
+            byCampaign[ck].signups += 1;
+            if (paying) byCampaign[ck].paying += 1;
+          }
+          sourceByUser[r.user_id] = {
+            heard_about: r.heard_about || null,
+            heard_about_detail: r.heard_about_detail || null,
+            campaign: a.utm_source ? [a.utm_source, a.utm_campaign].filter(Boolean).join(' / ') : null,
+          };
+        });
+        acquisition = {
+          bySource: Object.values(bySource).sort((x, y) => y.signups - x.signups),
+          byCampaign: Object.values(byCampaign).sort((x, y) => y.signups - x.signups).slice(0, 10),
+        };
+      }
+    }
+    users.forEach((u) => { u.source = sourceByUser[u.id] || null; });
+
     const activeSubscriberCount = subscriptionStatusCounts.active;
     const arpu = activeSubscriberCount > 0 ? mrr / activeSubscriberCount : 0;
 
@@ -5064,6 +5135,7 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
       },
       signupsByWeek,
       needsAttention,
+      acquisition,
       users,
     });
   } catch (error) {
