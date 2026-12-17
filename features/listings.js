@@ -299,10 +299,23 @@ module.exports = function registerListings(app, ctx) {
         current_landlord_name: clip(b.current_landlord_name, 120),
         current_landlord_phone: clip(b.current_landlord_phone, 40),
         years_at_current: clip(b.years_at_current, 40),
-        reference_name: clip(b.reference_name, 120),
-        reference_phone: clip(b.reference_phone, 40),
+        // Extra references (the form adds them one line at a time). The
+        // first one is also kept in reference_name/phone for older views.
+        references: (Array.isArray(b.references) ? b.references : [])
+          .slice(0, 5)
+          .map((r) => ({ name: clip(r && r.name, 120), phone: clip(r && r.phone, 40) }))
+          .filter((r) => r.name || r.phone),
+        reference_name: '',
+        reference_phone: '',
         message: clip(b.message, 2000),
       };
+      if (!details.references.length && (b.reference_name || b.reference_phone)) {
+        details.references = [{ name: clip(b.reference_name, 120), phone: clip(b.reference_phone, 40) }];
+      }
+      if (details.references.length) {
+        details.reference_name = details.references[0].name;
+        details.reference_phone = details.references[0].phone;
+      }
       const { data: dup } = await supabase.from('applications').select('id').eq('listing_id', l.id).eq('email', email).limit(1);
       if (dup && dup.length) return res.status(409).json({ error: 'You already applied for this unit. The landlord will contact you.' });
 
