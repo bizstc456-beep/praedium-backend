@@ -70,6 +70,15 @@ describe('founding offer', () => {
     expect(await f2.checkoutDiscountFor('u1')).toBeNull();
   });
 
+  test('partner landlords get the deal even when the public spots are gone', async () => {
+    process.env.FOUNDING_OFFER = 'off';
+    const f = createFounding({ supabase: fakeSupabase({ taken: 25, customer: { stripe_subscription_id: null } }), stripe: fakeStripe() });
+    expect(await f.checkoutDiscountFor('u1')).toBeNull();
+    expect(await f.partnerDiscountFor('u1')).toEqual([{ coupon: FOUNDING_COUPON_ID }]);
+    const g = createFounding({ supabase: fakeSupabase({ customer: { stripe_subscription_id: 'sub_old' } }), stripe: fakeStripe() });
+    expect(await g.partnerDiscountFor('u1')).toBeNull();
+  });
+
   test('removes the coupon after the 3rd paid month only', async () => {
     const sub = { discount: { coupon: { id: FOUNDING_COUPON_ID } } };
     const two = fakeStripe({ sub, paid: [{ amount_paid: 0 }, { amount_paid: 1950 }, { amount_paid: 1950 }] });

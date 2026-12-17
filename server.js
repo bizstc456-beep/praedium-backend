@@ -475,10 +475,8 @@ const REFERRAL_MAX_FREE_MONTHS = 12;
 // The longer trial only applies to a referred account's FIRST checkout --
 // someone who cancels and re-subscribes later gets the standard trial,
 // same as everyone else.
-// Landlords who came through an affiliate partner's link get the same
-// longer trial (pass hasPartner from partners.codeForUser).
-function getTrialDaysForCustomer(customer, hasPartner = false) {
-  if (customer && (customer.referred_by || hasPartner) && !customer.stripe_subscription_id) {
+function getTrialDaysForCustomer(customer) {
+  if (customer && customer.referred_by && !customer.stripe_subscription_id) {
     return REFERRAL_TRIAL_DAYS;
   }
   return STANDARD_TRIAL_DAYS;
@@ -3735,7 +3733,10 @@ app.get('/api/billing/plan/:user_id', requireAuth, async (req, res) => {
       trial_ends_at: customer ? customer.trial_ends_at : null,
       // 60 for a referred landlord's first checkout, otherwise 30 -- the
       // plan-picker and billing pages show whichever this says.
-      trial_days: getTrialDaysForCustomer(customer, Boolean(await partners.codeForUser(user_id)))
+      trial_days: getTrialDaysForCustomer(customer),
+      // Came through an affiliate partner and hasn't subscribed yet: gets
+      // the founding deal at checkout even when the public spots are gone.
+      founding_partner: Boolean(customer && !customer.stripe_subscription_id && await partners.codeForUser(user_id))
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -3813,14 +3814,25 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
         .select('referred_by, stripe_subscription_id')
         .eq('user_id', userId)
         .maybeSingle();
-      trialDays = getTrialDaysForCustomer(checkoutCustomer, Boolean(await partners.codeForUser(userId)));
+      trialDays = getTrialDaysForCustomer(checkoutCustomer);
     } catch (lookupErr) {
       console.error('Trial length lookup failed, using the standard trial:', lookupErr.message);
     }
 
     // Founding-landlord offer (lib/founding.js): null when it doesn't apply.
-    const foundingDiscount = await founding.checkoutDiscountFor(userId);
-    const checkoutMeta = { user_id: userId, plan_tier: tierKey, ...(foundingDiscount ? { founding: 'true' } : {}) };
+    // Landlords from an affiliate partner always get it and don't use up one
+    // of the public spots; everyone else gets it while spots remain.
+    let foundingDiscount = null;
+    let foundingKind = null;
+    if (await partners.codeForUser(userId)) {
+      foundingDiscount = await founding.partnerDiscountFor(userId);
+      if (foundingDiscount) foundingKind = 'partner';
+    }
+    if (!foundingDiscount) {
+      foundingDiscount = await founding.checkoutDiscountFor(userId);
+      if (foundingDiscount) foundingKind = 'true';
+    }
+    const checkoutMeta = { user_id: userId, plan_tier: tierKey, ...(foundingKind ? { founding: foundingKind } : {}) };
 
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
@@ -4496,7 +4508,7 @@ async function sendSMS(phone, message, user_id) {
 // Best-effort transactional email. Mirrors sendSMS's error handling: logs
 // and re-throws so a caller can catch it without the whole request failing
 // just because an email didn't go out.
-async function sendEmail(to, subject, html, attachments) {
+async function sendEmail(to, subject, html, attachments, options = {}) {
   if (!resendClient) {
     console.error('sendEmail called but RESEND_API_KEY is not set -- email not sent:', subject);
     return null;
@@ -4508,6 +4520,7 @@ async function sendEmail(to, subject, html, attachments) {
       subject,
       html: brandEmailHtml(html),
       ...(attachments && attachments.length ? { attachments } : {}),
+      ...(options.replyTo ? { replyTo: options.replyTo } : {}),
     });
     return result;
   } catch (error) {
