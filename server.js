@@ -61,6 +61,7 @@ const {
   isPngDataUrl,
 } = require('./lib/renewalNotice');
 const { buildRenewalNoticePdf } = require('./lib/renewalPdf');
+const { createFounding } = require('./lib/founding');
 const { parseInteracEmail, parseGmailForwardingConfirmation, matchTenant, normalize: normalizeName } = require('./lib/interac');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
@@ -97,6 +98,19 @@ const allowedOrigins = (process.env.FRONTEND_URL || 'https://www.praedium.pro,ht
   .split(',')
   .map((o) => o.trim().replace(/\/$/, ''))
   .concat(['http://localhost:3000']);
+
+// Public: founding-landlord spots left. The marketing site (praedium.pro)
+// reads it too, so it answers any origin; registered before the app-wide
+// CORS check below. It only returns counts, never who the members are.
+app.get('/api/public/founding-offer', cors(), async (req, res) => {
+  try {
+    const spots = await founding.getSpots();
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json(spots);
+  } catch (err) {
+    res.json({ active: false, limit: 0, taken: 0, remaining: 0 });
+  }
+});
 
 app.use(cors({
   origin: (origin, callback) => {
@@ -164,6 +178,7 @@ const supabase = createClient(
 
 // Stripe (Payments)
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+const founding = createFounding({ supabase, stripe });
 
 // Stripe API version "2025-03-31" ("Basil") and later removed
 // current_period_end/current_period_start from the top-level Subscription
@@ -3796,6 +3811,10 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
       console.error('Trial length lookup failed, using the standard trial:', lookupErr.message);
     }
 
+    // Founding-landlord offer (lib/founding.js): null when it doesn't apply.
+    const foundingDiscount = await founding.checkoutDiscountFor(userId);
+    const checkoutMeta = { user_id: userId, plan_tier: tierKey, ...(foundingDiscount ? { founding: 'true' } : {}) };
+
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       payment_method_types: ['card'],
@@ -3808,9 +3827,10 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
       ],
       subscription_data: {
         trial_period_days: trialDays,
-        metadata: { user_id: userId, plan_tier: tierKey },
+        metadata: checkoutMeta,
       },
-      metadata: { user_id: userId, plan_tier: tierKey },
+      metadata: checkoutMeta,
+      ...(foundingDiscount ? { discounts: foundingDiscount } : {}),
       // Stripe Tax calculates and collects Quebec GST/QST (and any other
       // jurisdiction's tax) automatically based on the customer's billing
       // address -- which is why the address has to actually be collected
@@ -4089,6 +4109,10 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
           .select('email, name, preferred_language')
           .single();
 
+        if (session.metadata && session.metadata.founding === 'true') {
+          await founding.markMember(userId);
+        }
+
         // Best-effort, same pattern as the trial-ending/deletion emails --
         // a failure here must never fail the webhook ack back to Stripe
         // (which would just cause Stripe to retry the whole event).
@@ -4119,6 +4143,8 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
 
     if (event.type === 'invoice.payment_succeeded') {
       const invoice = event.data.object;
+      // Founding offer: removes the 50% coupon after 3 paid months.
+      await founding.afterInvoicePaid(invoice);
       // Supabase/PostgREST treats .eq(col, null) as "col IS NULL", not as
       // a literal (never-matching) comparison -- so if invoice.customer
       // were ever missing, this would silently flip EVERY customer row
