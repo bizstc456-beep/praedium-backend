@@ -8,4 +8,5 @@ module.exports = function registerFeatures(app, ctx) {
   require('./owners')(app, ctx);
   require('./team')(app, ctx);
   require('./accounting')(app, ctx);
+  require('./partners')(app, ctx);
 };

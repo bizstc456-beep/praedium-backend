@@ -62,6 +62,7 @@ const {
 } = require('./lib/renewalNotice');
 const { buildRenewalNoticePdf } = require('./lib/renewalPdf');
 const { createFounding } = require('./lib/founding');
+const { createPartners } = require('./lib/partners');
 const { parseInteracEmail, parseGmailForwardingConfirmation, matchTenant, normalize: normalizeName } = require('./lib/interac');
 const Anthropic = require('@anthropic-ai/sdk');
 const multer = require('multer');
@@ -179,6 +180,7 @@ const supabase = createClient(
 // Stripe (Payments)
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const founding = createFounding({ supabase, stripe });
+const partners = createPartners({ supabase });
 
 // Stripe API version "2025-03-31" ("Basil") and later removed
 // current_period_end/current_period_start from the top-level Subscription
@@ -473,8 +475,10 @@ const REFERRAL_MAX_FREE_MONTHS = 12;
 // The longer trial only applies to a referred account's FIRST checkout --
 // someone who cancels and re-subscribes later gets the standard trial,
 // same as everyone else.
-function getTrialDaysForCustomer(customer) {
-  if (customer && customer.referred_by && !customer.stripe_subscription_id) {
+// Landlords who came through an affiliate partner's link get the same
+// longer trial (pass hasPartner from partners.codeForUser).
+function getTrialDaysForCustomer(customer, hasPartner = false) {
+  if (customer && (customer.referred_by || hasPartner) && !customer.stripe_subscription_id) {
     return REFERRAL_TRIAL_DAYS;
   }
   return STANDARD_TRIAL_DAYS;
@@ -533,7 +537,7 @@ function cleanAcquisition(body) {
 
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { email, password, name, phone, referred_by_code } = req.body;
+    const { email, password, name, phone, referred_by_code, partner_code } = req.body;
 
     if (!email || !password || !name) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -654,6 +658,9 @@ app.post('/api/auth/register', async (req, res) => {
       const { error: acqError } = await supabase.from('customers').update(acquisition).eq('user_id', authData.user.id);
       if (acqError) console.error('Register: signup source not saved (has sql/marketing_attribution.sql been run?):', acqError.message);
     }
+
+    // Affiliate partner from a partner link (lib/partners.js). Best-effort.
+    if (partner_code) await partners.attachToNewAccount(authData.user.id, partner_code);
 
     // Onboarding automation: welcome the new landlord by text as soon as
     // their account exists, mirroring the tenant welcome-SMS flow. Phone is
@@ -3728,7 +3735,7 @@ app.get('/api/billing/plan/:user_id', requireAuth, async (req, res) => {
       trial_ends_at: customer ? customer.trial_ends_at : null,
       // 60 for a referred landlord's first checkout, otherwise 30 -- the
       // plan-picker and billing pages show whichever this says.
-      trial_days: getTrialDaysForCustomer(customer)
+      trial_days: getTrialDaysForCustomer(customer, Boolean(await partners.codeForUser(user_id)))
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -3806,7 +3813,7 @@ app.post('/api/create-checkout-session', requireAuth, async (req, res) => {
         .select('referred_by, stripe_subscription_id')
         .eq('user_id', userId)
         .maybeSingle();
-      trialDays = getTrialDaysForCustomer(checkoutCustomer);
+      trialDays = getTrialDaysForCustomer(checkoutCustomer, Boolean(await partners.codeForUser(userId)));
     } catch (lookupErr) {
       console.error('Trial length lookup failed, using the standard trial:', lookupErr.message);
     }
@@ -4241,6 +4248,9 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
       } else {
         console.error('invoice.payment_succeeded: missing invoice.customer, skipping update to avoid matching every NULL stripe_customer_id row', invoice.id);
       }
+      // Affiliate partner: the first paid invoice earns the partner's bounty
+      // (lib/partners.js). Runs last and never fails the webhook.
+      await partners.afterInvoicePaid(invoice);
     }
 
     if (event.type === 'invoice.payment_failed') {
@@ -6345,6 +6355,7 @@ require('./features')(app, {
   sendEmail, sendSMS, escapeHtml, formatCentsCAD, formatLongDate, addDaysStr, addMonthsStr, quebecToday,
   extractClaudeText, extractJson, getLandlordDisplayName, getLandlordSignature, isPngDataUrl,
   ADMIN_EMAILS, AI_MODEL, recordRentPayment, teamAccess,
+  partners, requireAdmin,
 });
 
 // Upload errors (e.g. a file over the multer size limit) are thrown by
