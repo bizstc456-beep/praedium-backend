@@ -1,0 +1,73 @@
+{{ $fr := true }}{{ with .Data.preferred_language }}{{ if eq . "en" }}{{ $fr = false }}{{ end }}{{ end }}{{ if $fr }}<!DOCTYPE html><!--pd-email-v3-->
+<html lang="fr"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light"><meta name="supported-color-schemes" content="light">
+<title>Confirmez votre courriel</title>
+<style>
+  body{margin:0;padding:0;background-color:#f4efe4;}
+  a{color:#9c6b1d;}
+  @media only screen and (max-width:600px){
+    .pd-outer{padding:0 !important;}
+    .pd-card{border-radius:0 !important;}
+    .pd-inner{padding:26px 20px 8px 20px !important;}
+    .pd-btn{width:100% !important;}
+    h1{font-size:22px !important;}
+  }
+</style></head>
+<body style="margin:0;padding:0;background-color:#f4efe4;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">Un dernier clic pour activer votre compte Praedium.</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4efe4;">
+<tr><td align="center" class="pd-outer" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="pd-card" style="max-width:560px;background-color:#ffffff;border-radius:14px;overflow:hidden;">
+<tr><td align="center" style="background-color:#070707;padding:18px 16px;">
+<img src="https://app.praedium.pro/praedium-logo-email-v2.png" width="84" height="84" alt="Praedium" style="display:block;border:0;outline:none;text-decoration:none;width:84px;height:84px;">
+</td></tr>
+<tr><td class="pd-inner" style="padding:34px 36px 12px 36px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td class="pd-row" style="padding:0 0 8px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#9c6b1d;">Bienvenue</p></td></tr><tr><td class="pd-row" style="padding:0 0 18px 0;"><h1 style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:24px;line-height:1.3;font-weight:800;color:#1c1711;">Confirmez votre courriel</h1></td></tr><tr><td class="pd-row" style="padding:0 0 16px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:1.6;color:#3d352a;">Merci de vous être inscrit à Praedium! Confirmez votre adresse courriel pour activer votre compte.</p></td></tr><tr><td class="pd-row" style="padding:8px 0 22px 0;"><table role="presentation" class="pd-btn" cellpadding="0" cellspacing="0" style="border-collapse:separate;">
+<tr><td align="center" bgcolor="#c79a3d" style="border-radius:10px;background-color:#c79a3d;background-image:linear-gradient(135deg,#e2b85a 0%,#b5832c 100%);border-bottom:3px solid #8a5f17;">
+<a href="{{ .ConfirmationURL }}" target="_blank" style="display:block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;font-weight:700;line-height:1.3;color:#1d1405;text-decoration:none;text-align:center;border-radius:10px;">Confirmer mon courriel</a>
+</td></tr></table></td></tr><tr><td class="pd-row" style="padding:0 0 16px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:1.55;color:#7a6f5f;">Vous n’avez pas créé de compte? Ignorez simplement ce courriel.</p></td></tr></table>
+</td></tr>
+</table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;">
+<tr><td style="padding:18px 20px 8px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.6;color:#8a795c;text-align:center;">Des questions? Écrivez-nous à <a href="mailto:support@praedium.pro" style="color:#8a795c;">support@praedium.pro</a></td></tr>
+<tr><td style="padding:0 20px 24px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:11.5px;line-height:1.6;color:#a3967f;text-align:center;">Praedium · Saint-Constant (Québec) · <a href="https://praedium.pro" style="color:#a3967f;">praedium.pro</a></td></tr>
+</table>
+</td></tr></table>
+</body></html>{{ else }}<!DOCTYPE html><!--pd-email-v3-->
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light"><meta name="supported-color-schemes" content="light">
+<title>Confirm your email</title>
+<style>
+  body{margin:0;padding:0;background-color:#f4efe4;}
+  a{color:#9c6b1d;}
+  @media only screen and (max-width:600px){
+    .pd-outer{padding:0 !important;}
+    .pd-card{border-radius:0 !important;}
+    .pd-inner{padding:26px 20px 8px 20px !important;}
+    .pd-btn{width:100% !important;}
+    h1{font-size:22px !important;}
+  }
+</style></head>
+<body style="margin:0;padding:0;background-color:#f4efe4;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">One last click to activate your Praedium account.</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4efe4;">
+<tr><td align="center" class="pd-outer" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="pd-card" style="max-width:560px;background-color:#ffffff;border-radius:14px;overflow:hidden;">
+<tr><td align="center" style="background-color:#070707;padding:18px 16px;">
+<img src="https://app.praedium.pro/praedium-logo-email-v2.png" width="84" height="84" alt="Praedium" style="display:block;border:0;outline:none;text-decoration:none;width:84px;height:84px;">
+</td></tr>
+<tr><td class="pd-inner" style="padding:34px 36px 12px 36px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td class="pd-row" style="padding:0 0 8px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#9c6b1d;">Welcome</p></td></tr><tr><td class="pd-row" style="padding:0 0 18px 0;"><h1 style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:24px;line-height:1.3;font-weight:800;color:#1c1711;">Confirm your email</h1></td></tr><tr><td class="pd-row" style="padding:0 0 16px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:1.6;color:#3d352a;">Thanks for signing up for Praedium! Confirm your email address to activate your account.</p></td></tr><tr><td class="pd-row" style="padding:8px 0 22px 0;"><table role="presentation" class="pd-btn" cellpadding="0" cellspacing="0" style="border-collapse:separate;">
+<tr><td align="center" bgcolor="#c79a3d" style="border-radius:10px;background-color:#c79a3d;background-image:linear-gradient(135deg,#e2b85a 0%,#b5832c 100%);border-bottom:3px solid #8a5f17;">
+<a href="{{ .ConfirmationURL }}" target="_blank" style="display:block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;font-weight:700;line-height:1.3;color:#1d1405;text-decoration:none;text-align:center;border-radius:10px;">Confirm my email</a>
+</td></tr></table></td></tr><tr><td class="pd-row" style="padding:0 0 16px 0;"><p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:1.55;color:#7a6f5f;">Didn’t create an account? You can simply ignore this email.</p></td></tr></table>
+</td></tr>
+</table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;">
+<tr><td style="padding:18px 20px 8px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.6;color:#8a795c;text-align:center;">Questions? Write to <a href="mailto:support@praedium.pro" style="color:#8a795c;">support@praedium.pro</a></td></tr>
+<tr><td style="padding:0 20px 24px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:11.5px;line-height:1.6;color:#a3967f;text-align:center;">Praedium · Saint-Constant, Quebec · <a href="https://praedium.pro" style="color:#a3967f;">praedium.pro</a></td></tr>
+</table>
+</td></tr></table>
+</body></html>{{ end }}

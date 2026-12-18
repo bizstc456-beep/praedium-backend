@@ -1,4 +1,5 @@
 // Affiliate partner routes. Logic lives in lib/partners.js.
+const mail = require('../lib/emailLayout');
 function register(app, ctx) {
   const { partners, requireAdmin, sendEmail, escapeHtml } = ctx;
   const SITE = 'https://praedium.pro';
@@ -14,8 +15,6 @@ function register(app, ctx) {
     const money = fr
       ? `${amount.toLocaleString('fr-CA', { maximumFractionDigits: 2 })}&nbsp;$`
       : `$${amount.toLocaleString('en-CA', { maximumFractionDigits: 2 })}`;
-    const btn = (href, label) => `<p style="margin:14px 0"><a href="${href}" style="display:inline-block;background:#c9a45c;color:#1e1912;text-decoration:none;font-weight:600;padding:11px 18px;border-radius:10px">${label}</a></p>`;
-    const linkBox = (href) => `<p style="margin:6px 0 16px;padding:10px 12px;background:#f6ead0;border-radius:8px;font-family:Menlo,Consolas,monospace;font-size:13px;word-break:break-all">${escapeHtml(href)}</p>`;
     const T = fr ? {
       subject: 'Vos liens de partenaire Praedium',
       hi: `Bonjour ${name},`,
@@ -39,19 +38,23 @@ function register(app, ctx) {
       statsBtn: 'See my results',
       questions: 'Questions? Just reply to this email.',
     };
-    const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${T.hi}</p>
-<p>${T.thanks}</p>
-<p style="margin:16px 0 0"><strong>${T.shareTitle}</strong></p>
-${linkBox(link)}
-<p>${T.deal}</p>
-<p>${T.bounty}</p>
-<p style="margin:16px 0 0"><strong>${T.statsTitle}</strong></p>
-<p style="margin:4px 0">${T.statsText}</p>
-${btn(stats, T.statsBtn)}
-<p>${T.questions}</p>
-<p style="margin-top:24px">Felix<br>Praedium · <a href="${SITE}" style="color:#9c6b1d">praedium.pro</a></p>
-</div>`;
+    const html = mail.renderEmail({
+      lang: fr ? 'fr' : 'en',
+      eyebrow: fr ? 'Partenaire Praedium' : 'Praedium partner',
+      title: fr ? 'Vos liens de partenaire' : 'Your partner links',
+      blocks: [
+        mail.p(T.hi),
+        mail.p(T.thanks),
+        mail.p(`<strong>${T.shareTitle}</strong>`),
+        `<tr><td style="padding:0 0 16px 0;"><p style="margin:0;padding:12px 14px;background-color:#f8f3e8;border-radius:8px;font-family:Menlo,Consolas,monospace;font-size:13px;line-height:1.5;color:#1c1711;word-break:break-all;">${escapeHtml(link)}</p></td></tr>`,
+        mail.list([T.deal, T.bounty]),
+        mail.divider(),
+        mail.p(`<strong>${T.statsTitle}</strong><br>${T.statsText}`),
+        mail.button(T.statsBtn, stats),
+        mail.p(`${fr ? 'Merci!' : 'Thank you!'}<br>Félix Chaput<br>${fr ? 'Fondateur, Praedium' : 'Founder, Praedium'}`),
+      ],
+      footer: T.questions,
+    });
     return { subject: T.subject, html };
   }
 

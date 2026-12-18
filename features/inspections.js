@@ -5,6 +5,7 @@
 // each item shows its condition at move-in next to its condition today.
 const crypto = require('crypto');
 const { buildInspectionPdf, cleanRooms, compareMap } = require('../lib/inspectionPdf');
+const mail = require('../lib/emailLayout');
 
 const TYPES = ['move_in', 'move_out'];
 const clip = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
@@ -289,9 +290,18 @@ module.exports = function registerInspections(app, ctx) {
       if (tenant && tenant.email) {
         const fr = lang === 'fr';
         const title = insp.type === 'move_out' ? (fr ? 'Rapport d’inspection à la sortie' : 'Move-out inspection report') : (fr ? 'Rapport d’inspection à l’entrée' : 'Move-in inspection report');
-        const html = `<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml((tenant.name || '').split(' ')[0])},</p>
-<p>${fr ? `Voici le <strong>${title.toLowerCase()}</strong> de votre logement. Vérifiez-le, puis signez-le dans votre portail locataire. Vous pouvez y ajouter vos commentaires si vous n’êtes pas d’accord avec un élément.` : `Here is the <strong>${title.toLowerCase()}</strong> for your home. Please review it, then sign it in your tenant portal. You can add comments there if you disagree with anything.`}</p>
-<p><a href="https://app.praedium.pro/tenant" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Ouvrir mon portail' : 'Open my portal'}</a></p>`;
+        const html = mail.renderEmail({
+          lang: fr ? 'fr' : 'en',
+          eyebrow: fr ? 'Inspection du logement' : 'Home inspection',
+          title,
+          blocks: [
+            mail.greeting(fr ? 'fr' : 'en', (tenant.name || '').split(' ')[0]),
+            mail.p(fr ? `Voici le <strong>${title.toLowerCase()}</strong> de votre logement. Le PDF est joint.` : `Here is the <strong>${title.toLowerCase()}</strong> for your home. The PDF is attached.`),
+            mail.callout(fr ? 'Vérifiez-le, puis signez-le dans votre portail locataire. Vous pouvez y ajouter vos commentaires si vous n’êtes pas d’accord avec un élément.' : 'Please review it, then sign it in your tenant portal. You can add comments there if you disagree with anything.'),
+            mail.button(fr ? 'Ouvrir mon portail' : 'Open my portal', 'https://app.praedium.pro/tenant'),
+          ],
+          footer: fr ? 'Envoyé avec Praedium au nom de votre propriétaire.' : 'Sent with Praedium on behalf of your landlord.',
+        });
         await sendEmail(tenant.email, title, html, [{ filename: name, content: buf }]);
       }
       res.json({ success: true, inspection: data, emailed: !!(tenant && tenant.email) });
@@ -362,8 +372,16 @@ module.exports = function registerInspections(app, ctx) {
         const fr = owner.preferred_language === 'fr';
         await sendEmail(owner.email,
           fr ? `Rapport d’inspection signé par ${req.tenant.name}` : `Inspection report signed by ${req.tenant.name}`,
-          `<p>${fr ? `<strong>${escapeHtml(req.tenant.name)}</strong> a signé le rapport d’inspection.` : `<strong>${escapeHtml(req.tenant.name)}</strong> signed the inspection report.`}${updates.tenant_comments ? `</p><p>${fr ? 'Commentaires' : 'Comments'} : “${escapeHtml(updates.tenant_comments)}”` : ''}</p>
-<p><a href="https://app.praedium.pro/inspections/${insp.id}">${fr ? 'Voir le rapport' : 'View the report'}</a></p>`);
+          mail.renderEmail({
+            lang: fr ? 'fr' : 'en',
+            eyebrow: fr ? 'Inspection du logement' : 'Home inspection',
+            title: fr ? 'Rapport signé par le locataire' : 'Report signed by the tenant',
+            blocks: [
+              mail.p(fr ? `<strong>${escapeHtml(req.tenant.name)}</strong> a signé le rapport d’inspection.` : `<strong>${escapeHtml(req.tenant.name)}</strong> signed the inspection report.`),
+              updates.tenant_comments ? mail.callout(`<strong>${fr ? 'Commentaires du locataire' : 'Tenant’s comments'} :</strong> “${escapeHtml(updates.tenant_comments)}”`) : '',
+              mail.button(fr ? 'Voir le rapport' : 'View the report', `https://app.praedium.pro/inspections/${insp.id}`),
+            ],
+          }));
       }
     } catch (e) { console.error('Inspection signed notice failed:', e.message); }
     res.json({ success: true });

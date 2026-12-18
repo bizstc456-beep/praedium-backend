@@ -2,6 +2,7 @@
 // monthly statements (rent, expenses, management fee, net), payouts, and a
 // private read-only link the owner can open without an account.
 const crypto = require('crypto');
+const mail = require('../lib/emailLayout');
 const { loadPortfolio } = require('./portfolio');
 const { computeStatement, buildOwnerStatementPdf, monthRange } = require('../lib/ownerStatement');
 
@@ -165,10 +166,19 @@ module.exports = function registerOwners(app, ctx) {
       const link = `https://app.praedium.pro/owner/${o.share_token}`;
       await sendEmail(o.email,
         fr ? `Relevé du propriétaire — ${periodLabel(month, 'fr')}` : `Owner statement — ${periodLabel(month, 'en')}`,
-        `<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml(o.name.split(' ')[0])},</p>
-<p>${fr ? `Vous trouverez ci-joint votre relevé pour <strong>${periodLabel(month, 'fr')}</strong>, préparé par ${escapeHtml(manager)}.` : `Attached is your statement for <strong>${periodLabel(month, 'en')}</strong>, prepared by ${escapeHtml(manager)}.`}</p>
-<p>${fr ? 'Vous pouvez aussi consulter tous vos relevés en tout temps :' : 'You can also see all your statements at any time:'}</p>
-<p><a href="${link}" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Ouvrir mon portail propriétaire' : 'Open my owner portal'}</a></p>`,
+        mail.renderEmail({
+          lang,
+          eyebrow: fr ? 'Relevé du propriétaire' : 'Owner statement',
+          title: periodLabel(month, lang),
+          blocks: [
+            mail.greeting(lang, o.name.split(' ')[0]),
+            mail.p(fr ? `Vous trouverez ci-joint votre relevé pour <strong>${periodLabel(month, 'fr')}</strong>, préparé par ${escapeHtml(manager)}.` : `Attached is your statement for <strong>${periodLabel(month, 'en')}</strong>, prepared by ${escapeHtml(manager)}.`),
+            mail.p(fr ? 'Vous pouvez aussi consulter tous vos relevés en tout temps dans votre portail :' : 'You can also see all your statements at any time in your portal:'),
+            mail.button(fr ? 'Ouvrir mon portail propriétaire' : 'Open my owner portal', link),
+            mail.note(fr ? 'Ce lien est privé : ne le partagez pas.' : 'This link is private: don’t share it.'),
+          ],
+          footer: fr ? `Envoyé avec Praedium au nom de ${escapeHtml(manager)}.` : `Sent with Praedium on behalf of ${escapeHtml(manager)}.`,
+        }),
         [{ filename: name, content: buf }]);
       await supabase.from('owners').update({ last_statement_sent_at: new Date() }).eq('id', o.id);
       res.json({ success: true });

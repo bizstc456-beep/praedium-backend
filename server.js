@@ -48,6 +48,7 @@ const twilio = require('twilio');
 const { Resend } = require('resend');
 const { receiptNumberFor, formatCentsCAD, generateReceipt, buildRentReceiptEmail } = require('./lib/receipts');
 const { EMAIL_LOGO_URL, brandEmailHtml } = require('./lib/emailBrand');
+const mail = require('./lib/emailLayout');
 const { analyzePayments, extractJson } = require('./lib/paymentAnalysis');
 const {
   addMonths: addMonthsStr,
@@ -536,6 +537,9 @@ function cleanAcquisition(body) {
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { email, password, name, phone, referred_by_code, partner_code } = req.body;
+    // Language chosen on the signup page, so Supabase's own emails (confirm
+    // signup, password reset) can be sent in French or English.
+    const signupLang = req.body.preferred_language === 'en' ? 'en' : 'fr';
 
     if (!email || !password || !name) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -584,7 +588,7 @@ app.post('/api/auth/register', async (req, res) => {
     const { data: authData, error: authError } = await supabase.auth.signUp({
       email,
       password,
-      options: { emailRedirectTo: `${frontendUrl}/subscribe` }
+      options: { emailRedirectTo: `${frontendUrl}/subscribe`, data: { preferred_language: signupLang } }
     });
 
     if (authError) {
@@ -607,6 +611,7 @@ app.post('/api/auth/register', async (req, res) => {
           email,
           name,
           phone,
+          preferred_language: signupLang,
           status: 'active',
           plan_tier: DEFAULT_PLAN_TIER,
           // Every account gets a shareable code from day one, not just
@@ -2466,6 +2471,11 @@ app.put('/api/tenant-portal/language', requireTenantAuth, async (req, res) => {
       return res.status(500).json({ error: 'Failed to save language preference' });
     }
 
+    if (req.tenant.auth_user_id) {
+      supabase.auth.admin.updateUserById(req.tenant.auth_user_id, { user_metadata: { preferred_language } })
+        .catch((e) => console.error('Tenant auth language sync failed:', e.message));
+    }
+
     return res.status(200).json(tenant);
   } catch (err) {
     console.error('Tenant language update error', err);
@@ -2709,7 +2719,17 @@ app.put('/api/maintenance/:request_id', requireAuth, requireActiveBilling, async
           const body = status === 'resolved'
             ? (fr ? `Votre demande « ${title} » a été marquée comme réglée. Si le problème persiste, vous pouvez faire une nouvelle demande dans votre portail.` : `Your request “${title}” was marked as resolved. If the problem is still there, you can send a new request from your portal.`)
             : (fr ? `Votre locateur s’occupe de votre demande « ${title} ».` : `Your landlord is working on your request “${title}”.`);
-          await sendEmail(t.email, subject, `<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml((t.name || '').split(' ')[0])},</p><p>${body}</p>`);
+          await sendEmail(t.email, subject, mail.renderEmail({
+            lang: fr ? 'fr' : 'en',
+            eyebrow: fr ? 'Demande d’entretien' : 'Maintenance request',
+            title: subject,
+            blocks: [
+              mail.greeting(fr ? 'fr' : 'en', (t.name || '').split(' ')[0]),
+              mail.p(body),
+              mail.button(fr ? 'Ouvrir mon portail' : 'Open my portal', 'https://app.praedium.pro/tenant'),
+            ],
+            footer: fr ? 'Envoyé avec Praedium au nom de votre propriétaire.' : 'Sent with Praedium on behalf of your landlord.',
+          }));
         }
       } catch (e) {
         console.error('Maintenance status email failed:', e.message);
@@ -3338,13 +3358,18 @@ app.post('/api/tenant-portal/renewal-response', requireTenantAuth, async (req, r
         }[lang][response];
         const deadline = response === 'refused' ? renewalFollowUp(saved, quebecToday()).tal_deadline : null;
         const subject = lang === 'fr' ? `${saved.name} a répondu à votre avis de renouvellement` : `${saved.name} answered your renewal notice`;
-        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((landlord.name || '').split(' ')[0])},</p>
-<p><strong>${escapeHtml(saved.name)}</strong> ${label}${lang === 'fr' ? ', et a signé en ligne.' : ', and signed online.'}</p>
-${deadline ? `<p>${lang === 'fr' ? `Pour demander au TAL de fixer le loyer, faites la demande d’ici le ${formatLongDate(deadline, 'fr')}.` : `To ask the TAL to set the rent, apply by ${formatLongDate(deadline, 'en')}.`}</p>` : ''}
-<p>${lang === 'fr' ? 'L’avis signé est joint en PDF.' : 'The signed notice is attached as a PDF.'}</p>
-<p><a href="https://app.praedium.pro/renewals" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Voir les renouvellements' : 'Open lease renewals'}</a></p>
-</div>`;
+        const html = mail.renderEmail({
+          lang,
+          eyebrow: lang === 'fr' ? 'Renouvellement du bail' : 'Lease renewal',
+          title: lang === 'fr' ? `${saved.name} a répondu` : `${saved.name} answered`,
+          blocks: [
+            mail.greeting(lang, (landlord.name || '').split(' ')[0]),
+            mail.p(`<strong>${escapeHtml(saved.name)}</strong> ${label}${lang === 'fr' ? ', et a signé en ligne.' : ', and signed online.'}`),
+            deadline ? mail.callout(lang === 'fr' ? `Pour demander au TAL de fixer le loyer, faites la demande d’ici le <strong>${formatLongDate(deadline, 'fr')}</strong>.` : `To ask the TAL to set the rent, apply by <strong>${formatLongDate(deadline, 'en')}</strong>.`) : '',
+            mail.p(lang === 'fr' ? 'L’avis signé est joint en PDF.' : 'The signed notice is attached as a PDF.'),
+            mail.button(lang === 'fr' ? 'Voir les renouvellements' : 'Open lease renewals', 'https://app.praedium.pro/renewals'),
+          ],
+        });
         const pdf = await buildRenewalNoticePdf(notice.lang, notice.notice, notice.opts);
         await sendEmail(landlord.email, subject, html, [{ filename: renewalPdfName(notice.lang, notice.notice), content: pdf }]);
       }
@@ -4105,10 +4130,7 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
             : null;
           const price = subscription.items?.data?.[0]?.price;
           if (price?.unit_amount != null) {
-            monthlyPriceDisplay = (price.unit_amount / 100).toLocaleString('en-US', {
-              style: 'currency',
-              currency: (price.currency || 'usd').toUpperCase(),
-            });
+            monthlyPriceDisplay = { amount: price.unit_amount / 100, currency: (price.currency || 'cad').toUpperCase() };
           }
         } catch (subErr) {
           console.error('checkout.session.completed: failed to fetch subscription for trial_end', subErr.message);
@@ -4147,7 +4169,9 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
               firstName,
               planLabel,
               trialEndDate,
-              monthlyPriceDisplay: monthlyPriceDisplay || '',
+              monthlyPriceDisplay: monthlyPriceDisplay
+                ? monthlyPriceDisplay.amount.toLocaleString(updatedCustomer.preferred_language === 'fr' ? 'fr-CA' : 'en-CA', { style: 'currency', currency: monthlyPriceDisplay.currency })
+                : '',
               dashboardUrl: frontendUrl,
             });
             await sendEmail(updatedCustomer.email, subject, html);
@@ -4534,197 +4558,103 @@ async function sendEmail(to, subject, html, attachments, options = {}) {
 // period. Bilingual based on the customer's own preferred_language
 // (defaults to English).
 function buildDeletionRequestEmail(language, cancelUrl, graceDays) {
-  if (language === 'fr') {
-    return {
-      subject: 'Suppression de compte demandee - Praedium',
-      html: `
-        <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
-          <h2>Suppression de compte demandee</h2>
-          <p>Une demande de suppression a ete faite pour votre compte Praedium.</p>
-          <p>Si c'est vous qui avez fait cette demande et que vous voulez continuer, aucune action n'est requise -- votre compte sera traite apres la periode de grace de ${graceDays} jours.</p>
-          <p><strong>Si vous n'avez pas fait cette demande, ou si vous avez change d'idee</strong>, vous pouvez l'annuler en cliquant ci-dessous dans les ${graceDays} prochains jours :</p>
-          <p style="text-align: center; margin: 24px 0;">
-            <a href="${cancelUrl}" style="background:#1f2937; color:white; padding:12px 24px; border-radius:8px; text-decoration:none; display:inline-block;">Annuler la suppression</a>
-          </p>
-          <p style="color:#666; font-size: 13px;">Ce lien expire dans ${graceDays} jours. Si vous avez des questions, repondez simplement a ce courriel.</p>
-        </div>
-      `
-    };
-  }
+  const fr = language === 'fr';
   return {
-    subject: 'Account deletion requested - Praedium',
-    html: `
-      <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
-        <h2>Account deletion requested</h2>
-        <p>A deletion request was made for your Praedium account.</p>
-        <p>If this was you and you'd like to proceed, no action is needed -- your account will be processed after the ${graceDays}-day grace period.</p>
-        <p><strong>If you didn't request this, or changed your mind</strong>, you can cancel it below within the next ${graceDays} days:</p>
-        <p style="text-align: center; margin: 24px 0;">
-          <a href="${cancelUrl}" style="background:#1f2937; color:white; padding:12px 24px; border-radius:8px; text-decoration:none; display:inline-block;">Cancel deletion</a>
-        </p>
-        <p style="color:#666; font-size: 13px;">This link expires in ${graceDays} days. If you have questions, just reply to this email.</p>
-      </div>
-    `
+    subject: fr ? 'Suppression de compte demandée - Praedium' : 'Account deletion requested - Praedium',
+    html: mail.renderEmail({
+      lang: fr ? 'fr' : 'en',
+      eyebrow: fr ? 'Votre compte' : 'Your account',
+      title: fr ? 'Suppression de compte demandée' : 'Account deletion requested',
+      blocks: [
+        mail.p(fr ? 'Une demande de suppression a été faite pour votre compte Praedium.' : 'A deletion request was made for your Praedium account.'),
+        mail.p(fr
+          ? `Si c’est bien vous et que vous voulez continuer, vous n’avez rien à faire : votre compte sera supprimé après la période de grâce de ${graceDays} jours.`
+          : `If this was you and you'd like to proceed, no action is needed: your account will be deleted after the ${graceDays}-day grace period.`),
+        mail.callout(fr
+          ? `<strong>Ce n’est pas vous, ou vous avez changé d’idée?</strong> Annulez la suppression dans les ${graceDays} prochains jours.`
+          : `<strong>Didn't request this, or changed your mind?</strong> Cancel the deletion within the next ${graceDays} days.`),
+        mail.button(fr ? 'Annuler la suppression' : 'Cancel deletion', cancelUrl),
+        mail.note(fr ? `Ce lien expire dans ${graceDays} jours.` : `This link expires in ${graceDays} days.`),
+      ],
+    }),
   };
 }
 
 function buildDeletionCancelledEmail(language) {
-  if (language === 'fr') {
-    return {
-      subject: 'Suppression de compte annulee - Praedium',
-      html: `<div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;"><h2>Suppression annulee</h2><p>Votre demande de suppression de compte a bien ete annulee. Votre compte et vos donnees restent actifs, sans aucun changement.</p></div>`
-    };
-  }
+  const fr = language === 'fr';
   return {
-    subject: 'Account deletion cancelled - Praedium',
-    html: `<div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;"><h2>Deletion cancelled</h2><p>Your account deletion request has been cancelled. Your account and data remain active, with no changes made.</p></div>`
+    subject: fr ? 'Suppression de compte annulée - Praedium' : 'Account deletion cancelled - Praedium',
+    html: mail.renderEmail({
+      lang: fr ? 'fr' : 'en',
+      eyebrow: fr ? 'Votre compte' : 'Your account',
+      title: fr ? 'Suppression annulée' : 'Deletion cancelled',
+      blocks: [
+        mail.p(fr
+          ? 'Votre demande de suppression de compte a bien été annulée. Votre compte et vos données restent actifs, sans aucun changement.'
+          : 'Your account deletion request has been cancelled. Your account and data remain active, with no changes made.'),
+        mail.button(fr ? 'Ouvrir Praedium' : 'Open Praedium', 'https://app.praedium.pro'),
+      ],
+    }),
   };
 }
 
-// Trial-ending-reminder email: tells the account holder their 30-day
-// Stripe trial is about to end and their card will be charged
-// automatically, with enough notice to cancel first if they don't want
-// that. Bilingual based on the customer's own preferred_language, same
-// pattern as the account-deletion emails above.
+// Trial-ending-reminder email: tells the account holder their Stripe trial
+// is about to end and their card will be charged automatically, with
+// enough notice to cancel first if they don't want that.
 function buildTrialEndingEmail(language, daysLeft, planLabel, monthlyPrice) {
-  const priceDisplay = monthlyPrice ? `$${monthlyPrice.toFixed(2)}` : null;
-  if (language === 'fr') {
-    const priceLine = priceDisplay ? ` de ${priceDisplay}` : '';
-    return {
-      subject: `Votre essai Praedium se termine dans ${daysLeft} jour${daysLeft > 1 ? 's' : ''}`,
-      html: `
-        <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
-          <h2>Votre essai gratuit se termine bientot</h2>
-          <p>Votre essai gratuit du forfait <strong>${planLabel}</strong> se termine dans ${daysLeft} jour${daysLeft > 1 ? 's' : ''}.</p>
-          <p>Aucune action n'est requise pour continuer -- votre carte sera automatiquement facturee${priceLine}/mois a la fin de l'essai.</p>
-          <p>Si vous souhaitez annuler avant la facturation, vous pouvez le faire a tout moment depuis la page Facturation de votre compte.</p>
-          <p style="color:#666; font-size: 13px;">Si vous avez des questions, repondez simplement a ce courriel.</p>
-        </div>
-      `
-    };
-  }
-  const priceLine = priceDisplay ? ` ${priceDisplay}/month` : '';
+  const fr = language === 'fr';
+  const priceDisplay = monthlyPrice ? new Intl.NumberFormat(fr ? 'fr-CA' : 'en-CA', { style: 'currency', currency: 'CAD' }).format(monthlyPrice) : null;
+  const days = fr ? `${daysLeft} jour${daysLeft > 1 ? 's' : ''}` : `${daysLeft} day${daysLeft > 1 ? 's' : ''}`;
   return {
-    subject: `Your Praedium trial ends in ${daysLeft} day${daysLeft > 1 ? 's' : ''}`,
-    html: `
-      <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
-        <h2>Your free trial is ending soon</h2>
-        <p>Your free trial of the <strong>${planLabel}</strong> plan ends in ${daysLeft} day${daysLeft > 1 ? 's' : ''}.</p>
-        <p>No action is needed to continue -- your card will be automatically charged${priceLine} once the trial ends.</p>
-        <p>If you'd like to cancel before being charged, you can do that anytime from your account's Billing page.</p>
-        <p style="color:#666; font-size: 13px;">If you have questions, just reply to this email.</p>
-      </div>
-    `
+    subject: fr ? `Votre essai Praedium se termine dans ${days}` : `Your Praedium trial ends in ${days}`,
+    html: mail.renderEmail({
+      lang: fr ? 'fr' : 'en',
+      eyebrow: fr ? 'Votre abonnement' : 'Your subscription',
+      title: fr ? 'Votre essai gratuit se termine bientôt' : 'Your free trial is ending soon',
+      blocks: [
+        mail.p(fr
+          ? `Votre essai gratuit du forfait <strong>${planLabel}</strong> se termine dans ${days}.`
+          : `Your free trial of the <strong>${planLabel}</strong> plan ends in ${days}.`),
+        mail.details([
+          [fr ? 'Forfait' : 'Plan', planLabel],
+          [fr ? 'Après l’essai' : 'After the trial', priceDisplay ? (fr ? `${priceDisplay} par mois` : `${priceDisplay} per month`) : ''],
+        ]),
+        mail.p(fr
+          ? 'Vous n’avez rien à faire pour continuer : votre carte sera facturée automatiquement à la fin de l’essai. Pour annuler avant, allez à la page Facturation.'
+          : 'No action is needed to continue: your card will be charged automatically when the trial ends. To cancel before then, go to the Billing page.'),
+        mail.button(fr ? 'Gérer mon abonnement' : 'Manage my subscription', 'https://app.praedium.pro/payment'),
+      ],
+    }),
   };
 }
 
 // Subscription-confirmed email: fires once from the checkout.session.
 // completed webhook, right after Stripe hands back a real subscription.
-// Visually this matches the branded Supabase auth emails (confirm-signup,
-// tenant invite, password reset) rather than the plainer sans-serif
-// deletion/trial-ending emails above -- same dark header/footer bands,
-// gold gradient CTA button and logo lockup, since this is the first thing
-// a brand-new paying... well, not-yet-paying-for-30-days landlord sees
-// after checkout, and it should look like the rest of the product.
-// EMAIL_LOGO_URL comes from lib/emailBrand.js (shared with the branded header).
-const EMAIL_FONT = "'Public Sans',Helvetica,Arial,sans-serif";
-
 function buildSubscriptionConfirmedEmail(language, { firstName, planLabel, trialEndDate, monthlyPriceDisplay, dashboardUrl }) {
-  const isFr = language === 'fr';
-  const greetingName = firstName || (isFr ? 'bonjour' : 'there');
-
-  const subject = isFr
-    ? `Votre abonnement ${planLabel} est confirme - Praedium`
+  const fr = language === 'fr';
+  const subject = fr
+    ? `Votre abonnement ${planLabel} est confirmé - Praedium`
     : `Your ${planLabel} subscription is confirmed - Praedium`;
-
-  const eyebrow = isFr ? 'Abonnement confirme' : 'Subscription confirmed';
-  const heading = isFr ? `Bienvenue, ${greetingName}!` : `You're all set, ${greetingName}!`;
-  const body = isFr
-    ? `Votre forfait <strong>${planLabel}</strong> est maintenant actif. Votre premier mois est gratuit &mdash; aucuns frais avant le <strong>${trialEndDate}</strong>, puis ${monthlyPriceDisplay}/mois par la suite. Annulez a tout moment avant cette date depuis la page Facturation pour ne rien payer.`
-    : `Your <strong>${planLabel}</strong> plan is now active. Your first month is free &mdash; nothing is charged until <strong>${trialEndDate}</strong>, then ${monthlyPriceDisplay}/month after that. Cancel anytime before then from the Billing page and you won't be charged.`;
-  const ctaLabel = isFr ? 'Aller a mon tableau de bord' : 'Go to my dashboard';
-  const footerNote = isFr
-    ? 'Vous pouvez gerer ou annuler votre abonnement a tout moment depuis la page Facturation de votre compte.'
-    : 'You can manage or cancel your subscription anytime from your account\'s Billing page.';
-
-  const html = `
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f7f2e4;">
-  <tr>
-    <td align="center" style="background-color:#070707;padding:30px 16px;">
-      <img src="${EMAIL_LOGO_URL}" width="128" height="128" alt="Praedium" style="display:block;">
-    </td>
-  </tr>
-</table>
-
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f7f2e4;">
-  <tr>
-    <td align="center" style="padding:0 16px 0 16px;">
-      <table role="presentation" width="480" cellpadding="0" cellspacing="0" style="max-width:480px;width:100%;">
-        <tr>
-          <td style="padding:40px 40px 0 40px;" align="center">
-            <div style="display:inline-block;padding:5px 14px;border-radius:999px;background-color:#f6ead0;font-family:${EMAIL_FONT};font-size:11px;font-weight:700;letter-spacing:1.3px;color:#9c6b1d;text-transform:uppercase;">
-              ${eyebrow}
-            </div>
-          </td>
-        </tr>
-        <tr>
-          <td style="padding:16px 40px 0 40px;text-align:center;">
-            <h1 style="margin:0;font-family:${EMAIL_FONT};font-size:25px;line-height:1.3;color:#231c12;font-weight:800;">
-              ${heading}
-            </h1>
-          </td>
-        </tr>
-        <tr>
-          <td style="padding:14px 40px 0 40px;text-align:center;">
-            <p style="margin:0;font-family:${EMAIL_FONT};font-size:15px;line-height:1.6;color:#70644c;">
-              ${body}
-            </p>
-          </td>
-        </tr>
-        <tr>
-          <td style="padding:26px 40px 0 40px;" align="center">
-            <table role="presentation" cellpadding="0" cellspacing="0">
-              <tr>
-                <td style="border-radius:11px;background-color:#ad7a2b;background-image:linear-gradient(135deg,#e8bb54 0%,#ad7a2b 100%);border-bottom:3px solid #7a5415;">
-                  <a href="${dashboardUrl}" target="_blank" style="display:inline-block;padding:15px 38px;font-family:${EMAIL_FONT};font-size:15px;font-weight:700;color:#2b1c08;text-decoration:none;border-radius:11px;letter-spacing:0.2px;">
-                    ${ctaLabel}
-                  </a>
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-        <tr>
-          <td style="padding:22px 40px 28px 40px;">
-            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f6ead0;border-radius:10px;">
-              <tr>
-                <td style="padding:16px 20px;font-family:${EMAIL_FONT};font-size:13px;line-height:1.6;color:#6b4e13;">
-                  ${footerNote}
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-        <tr><td style="padding-top:34px;line-height:1px;font-size:1px;">&nbsp;</td></tr>
-      </table>
-    </td>
-  </tr>
-</table>
-
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
-  <tr>
-    <td align="center" style="background-color:#070707;padding:26px 40px 30px 40px;">
-      <p style="margin:0;font-family:${EMAIL_FONT};font-size:12px;line-height:1.6;color:#8a795c;text-align:center;">
-        ${isFr ? 'Des questions? Repondez simplement a ce courriel.' : 'Questions? Just reply to this email.'}
-      </p>
-      <p style="margin:10px 0 0 0;font-family:${EMAIL_FONT};font-size:11.5px;color:#5e5240;text-align:center;">
-        Praedium &middot; Quebec &middot; praedium.pro
-      </p>
-    </td>
-  </tr>
-</table>
-`;
-
+  const html = mail.renderEmail({
+    lang: fr ? 'fr' : 'en',
+    preheader: fr ? `Aucuns frais avant le ${trialEndDate}.` : `Nothing is charged until ${trialEndDate}.`,
+    eyebrow: fr ? 'Abonnement confirmé' : 'Subscription confirmed',
+    title: fr ? `Bienvenue${firstName ? `, ${firstName}` : ''}!` : `You're all set${firstName ? `, ${firstName}` : ''}!`,
+    blocks: [
+      mail.p(fr
+        ? `Votre forfait <strong>${planLabel}</strong> est maintenant actif. Vous ne payez rien pendant l’essai gratuit.`
+        : `Your <strong>${planLabel}</strong> plan is now active. You pay nothing during the free trial.`),
+      mail.details([
+        [fr ? 'Forfait' : 'Plan', planLabel],
+        [fr ? 'Premier paiement' : 'First payment', trialEndDate],
+        [fr ? 'Ensuite' : 'Then', monthlyPriceDisplay ? (fr ? `${monthlyPriceDisplay} par mois` : `${monthlyPriceDisplay} per month`) : ''],
+      ]),
+      mail.button(fr ? 'Aller à mon tableau de bord' : 'Go to my dashboard', dashboardUrl),
+      mail.note(fr
+        ? 'Vous pouvez gérer ou annuler votre abonnement à tout moment depuis la page Facturation. Si vous annulez avant la fin de l’essai, rien n’est facturé.'
+        : 'You can manage or cancel your subscription anytime from the Billing page. Cancel before the trial ends and nothing is charged.'),
+    ],
+  });
   return { subject, html };
 }
 
@@ -5285,6 +5215,12 @@ app.put('/api/account', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'Failed to save changes' });
     }
 
+    // Keep the login account in step, so password-reset emails use the same language.
+    if (updates.preferred_language) {
+      supabase.auth.admin.updateUserById(req.user.id, { user_metadata: { preferred_language: updates.preferred_language } })
+        .catch((e) => console.error('Auth language sync failed:', e.message));
+    }
+
     return res.status(200).json(account);
   } catch (err) {
     console.error('Account update error', err);
@@ -5689,12 +5625,17 @@ function buildRenewalReminderEmail(lang, landlordFirstName, items) {
       : `${who} refused the change. To ask the TAL to set the rent, apply by ${formatLongDate(it.date, 'en')}.`;
   };
   const subject = fr ? 'Renouvellements de bail : à faire' : 'Lease renewals: action needed';
-  const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml(landlordFirstName || '')},</p>
-<ul style="padding-left:20px">${items.map((it) => `<li style="margin:0 0 10px">${line(it)}</li>`).join('')}</ul>
-<p><a href="${url}" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Préparer les avis' : 'Prepare the notices'}</a></p>
-<p style="font-size:12.5px;color:#6b6257">${fr ? 'Rappel général, pas un avis juridique.' : 'General reminder, not legal advice.'}</p>
-</div>`;
+  const html = mail.renderEmail({
+    lang: fr ? 'fr' : 'en',
+    eyebrow: fr ? 'Renouvellements de bail' : 'Lease renewals',
+    title: fr ? 'Avis à préparer' : 'Notices to prepare',
+    blocks: [
+      mail.greeting(fr ? 'fr' : 'en', landlordFirstName || ''),
+      mail.list(items.map(line)),
+      mail.button(fr ? 'Préparer les avis' : 'Prepare the notices', url),
+      mail.note(fr ? 'Rappel général, pas un avis juridique.' : 'General reminder, not legal advice.'),
+    ],
+  });
   return { subject, html };
 }
 
@@ -5967,10 +5908,16 @@ app.post('/api/webhooks/resend-inbound', express.raw({ type: '*/*', limit: '1mb'
       const lang = landlord.preferred_language === 'fr' ? 'fr' : 'en';
       const amountText = formatCentsCAD(parsed.amount, lang);
       const subject = lang === 'fr' ? `Virement Interac à vérifier : ${amountText} de ${parsed.sender}` : `e-Transfer to review: ${amountText} from ${parsed.sender}`;
-      const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${lang === 'fr' ? `Nous avons reçu un virement Interac de <strong>${escapeHtml(parsed.sender)}</strong> (${amountText}), mais nous ne sommes pas certains à quel locataire il correspond.` : `We received an Interac e-Transfer from <strong>${escapeHtml(parsed.sender)}</strong> (${amountText}), but we're not sure which tenant it's from.`}</p>
-<p><a href="https://app.praedium.pro/properties?review=etransfers" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Associer le paiement' : 'Match the payment'}</a></p>
-</div>`;
+      const html = mail.renderEmail({
+        lang,
+        eyebrow: lang === 'fr' ? 'Virement Interac' : 'Interac e-Transfer',
+        title: lang === 'fr' ? 'Un paiement à associer' : 'A payment to match',
+        blocks: [
+          mail.p(lang === 'fr' ? 'Nous avons reçu un virement Interac, mais nous ne sommes pas certains à quel locataire il correspond.' : 'We received an Interac e-Transfer, but we\'re not sure which tenant it\'s from.'),
+          mail.details([[lang === 'fr' ? 'De' : 'From', escapeHtml(parsed.sender)], [lang === 'fr' ? 'Montant' : 'Amount', amountText]]),
+          mail.button(lang === 'fr' ? 'Associer le paiement' : 'Match the payment', 'https://app.praedium.pro/properties?review=etransfers'),
+        ],
+      });
       sendEmail(landlord.email, subject, html).catch((e) => console.error('Review email failed:', e.message));
     }
   } catch (error) {
@@ -6116,11 +6063,16 @@ async function checkEtransferForwarding() {
       if (!tenants.some((t) => t.payment_method_pref === 'etransfer')) continue;
       const fr = c.preferred_language === 'fr';
       const subject = fr ? 'Suivi des virements Interac : aucun courriel reçu depuis 35 jours' : 'e-Transfer tracking: no email received in 35 days';
-      const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${fr ? 'Bonjour' : 'Hi'} ${escapeHtml((c.name || '').split(' ')[0])},</p>
-<p>${fr ? 'Praedium n’a reçu aucun avis de virement Interac depuis 35 jours. Si vos locataires paient toujours par virement, votre règle de transfert de courriels a peut-être été désactivée.' : 'Praedium hasn’t received an Interac deposit email in 35 days. If your tenants still pay by e-Transfer, your email forwarding rule may have stopped.'}</p>
-<p><a href="https://app.praedium.pro/settings" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Vérifier le transfert' : 'Check forwarding'}</a></p>
-</div>`;
+      const html = mail.renderEmail({
+        lang: fr ? 'fr' : 'en',
+        eyebrow: fr ? 'Virements Interac' : 'Interac e-Transfers',
+        title: fr ? 'Aucun virement reçu depuis 35 jours' : 'No e-Transfer received in 35 days',
+        blocks: [
+          mail.greeting(fr ? 'fr' : 'en', (c.name || '').split(' ')[0]),
+          mail.p(fr ? 'Praedium n’a reçu aucun avis de virement Interac depuis 35 jours. Si vos locataires paient toujours par virement, votre règle de transfert de courriels a peut-être été désactivée.' : 'Praedium hasn’t received an Interac deposit email in 35 days. If your tenants still pay by e-Transfer, your email forwarding rule may have stopped.'),
+          mail.button(fr ? 'Vérifier le transfert' : 'Check forwarding', 'https://app.praedium.pro/settings'),
+        ],
+      });
       try {
         await sendEmail(c.email, subject, html);
         await supabase.from('customers').update({ etransfer_health_warned_at: new Date() }).eq('user_id', c.user_id);
@@ -6239,15 +6191,24 @@ app.post('/api/tenant-portal/declare-payment', requireTenantAuth, async (req, re
         const amountText = formatCentsCAD(amount, lang);
         const methodText = { en: { 'e-transfer': 'an Interac e-Transfer', cheque: 'a cheque', cash: 'cash', other: 'a payment' }, fr: { 'e-transfer': 'un virement Interac', cheque: 'un chèque', cash: 'un paiement comptant', other: 'un paiement' } }[lang][method];
         const subject = lang === 'fr' ? `${t.name} dit avoir payé ${amountText}` : `${t.name} says they paid ${amountText}`;
-        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((landlord.name || '').split(' ')[0])},</p>
-<p>${lang === 'fr'
-    ? `<strong>${escapeHtml(t.name)}</strong> indique vous avoir envoyé ${methodText} de <strong>${amountText}</strong> le ${formatLongDate(sentDate, 'fr')}.`
-    : `<strong>${escapeHtml(t.name)}</strong> says they sent you ${methodText} of <strong>${amountText}</strong> on ${formatLongDate(sentDate, 'en')}.`}</p>
-${note ? `<p style="color:#6b6257">“${escapeHtml(note)}”</p>` : ''}
-<p>${lang === 'fr' ? 'Vérifiez votre compte, puis confirmez en un clic : le paiement est inscrit et le reçu envoyé.' : 'Check your account, then confirm in one click: the payment is recorded and the receipt sent.'}</p>
-<p><a href="https://app.praedium.pro/properties?review=payments" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${lang === 'fr' ? 'Confirmer le paiement' : 'Confirm the payment'}</a></p>
-</div>`;
+        const html = mail.renderEmail({
+          lang,
+          eyebrow: lang === 'fr' ? 'Paiement à confirmer' : 'Payment to confirm',
+          title: lang === 'fr' ? `${t.name} dit avoir payé` : `${t.name} says they paid`,
+          blocks: [
+            mail.greeting(lang, (landlord.name || '').split(' ')[0]),
+            mail.p(lang === 'fr'
+              ? `<strong>${escapeHtml(t.name)}</strong> indique vous avoir envoyé ${methodText}.`
+              : `<strong>${escapeHtml(t.name)}</strong> says they sent you ${methodText}.`),
+            mail.details([
+              [lang === 'fr' ? 'Montant' : 'Amount', amountText],
+              [lang === 'fr' ? 'Envoyé le' : 'Sent on', formatLongDate(sentDate, lang)],
+              [lang === 'fr' ? 'Note du locataire' : 'Tenant\'s note', note ? `“${escapeHtml(note)}”` : ''],
+            ]),
+            mail.p(lang === 'fr' ? 'Vérifiez votre compte, puis confirmez en un clic : le paiement est inscrit et le reçu envoyé.' : 'Check your account, then confirm in one click: the payment is recorded and the receipt sent.'),
+            mail.button(lang === 'fr' ? 'Confirmer le paiement' : 'Confirm the payment', 'https://app.praedium.pro/properties?review=payments'),
+          ],
+        });
         await sendEmail(landlord.email, subject, html);
       }
     } catch (e) {
@@ -6336,12 +6297,19 @@ app.post('/api/declarations/:id/reject', requireAuth, requireActiveBilling, asyn
         const lang = t.preferred_language === 'fr' ? 'fr' : 'en';
         const amountText = formatCentsCAD(d.amount, lang);
         const subject = lang === 'fr' ? 'Votre paiement n’a pas encore été reçu' : 'Your payment hasn’t been received yet';
-        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml((t.name || '').split(' ')[0])},</p>
-<p>${lang === 'fr'
-    ? `Votre locateur n’a pas encore reçu le paiement de ${amountText} que vous avez indiqué avoir envoyé le ${formatLongDate(String(d.sent_date).slice(0, 10), 'fr')}. Vérifiez auprès de votre banque que le virement a bien été envoyé à la bonne adresse, ou contactez votre locateur.`
-    : `Your landlord hasn’t received the ${amountText} payment you said you sent on ${formatLongDate(String(d.sent_date).slice(0, 10), 'en')} yet. Check with your bank that it went to the right address, or contact your landlord.`}</p>
-</div>`;
+        const html = mail.renderEmail({
+          lang,
+          eyebrow: lang === 'fr' ? 'Votre paiement' : 'Your payment',
+          title: subject,
+          blocks: [
+            mail.greeting(lang, (t.name || '').split(' ')[0]),
+            mail.p(lang === 'fr'
+              ? `Votre locateur n’a pas encore reçu le paiement de <strong>${amountText}</strong> que vous avez indiqué avoir envoyé le ${formatLongDate(String(d.sent_date).slice(0, 10), 'fr')}.`
+              : `Your landlord hasn’t received the <strong>${amountText}</strong> payment you said you sent on ${formatLongDate(String(d.sent_date).slice(0, 10), 'en')} yet.`),
+            mail.callout(lang === 'fr' ? 'Vérifiez auprès de votre banque que le virement a bien été envoyé à la bonne adresse, ou contactez votre locateur.' : 'Check with your bank that it went to the right address, or contact your landlord.'),
+          ],
+          footer: lang === 'fr' ? 'Envoyé avec Praedium au nom de votre propriétaire.' : 'Sent with Praedium on behalf of your landlord.',
+        });
         await sendEmail(t.email, subject, html);
       }
     } catch (e) {

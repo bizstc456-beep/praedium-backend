@@ -4,6 +4,7 @@
 // login, and the server then acts as the account owner for them: requireAuth
 // swaps req.user.id for the owner's id, so every existing route works on the
 // owner's data without changes.
+const mail = require('../lib/emailLayout');
 const crypto = require('crypto');
 
 const ROLES = ['manager', 'viewer'];
@@ -101,10 +102,18 @@ function register(app, ctx) {
     const roleTxt = row.role === 'viewer' ? (fr ? 'en lecture seule' : 'with view-only access') : (fr ? 'comme gestionnaire' : 'as a manager');
     await sendEmail(row.email,
       fr ? `${ownerName} vous invite sur Praedium` : `${ownerName} invited you to Praedium`,
-      `<p>${fr ? 'Bonjour' : 'Hi'}${row.name ? ` ${escapeHtml(row.name.split(' ')[0])}` : ''},</p>
-<p>${fr ? `<strong>${escapeHtml(ownerName)}</strong> vous invite à rejoindre son compte Praedium ${roleTxt}.` : `<strong>${escapeHtml(ownerName)}</strong> invited you to join their Praedium account ${roleTxt}.`}</p>
-<p><a href="${inviteLink(row.invite_token)}" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Accepter l’invitation' : 'Accept the invitation'}</a></p>
-<p style="font-size:13px;color:#6b6257">${fr ? 'Ce lien est personnel. Il expire dans 14 jours.' : 'This link is personal. It expires in 14 days.'}</p>`);
+      mail.renderEmail({
+        lang: fr ? 'fr' : 'en',
+        preheader: fr ? `${ownerName} vous invite sur Praedium` : `${ownerName} invited you to Praedium`,
+        eyebrow: fr ? 'Invitation d’équipe' : 'Team invitation',
+        title: fr ? `${ownerName} vous invite sur Praedium` : `${ownerName} invited you to Praedium`,
+        blocks: [
+          mail.greeting(fr ? 'fr' : 'en', row.name ? row.name.split(' ')[0] : ''),
+          mail.p(fr ? `<strong>${escapeHtml(ownerName)}</strong> vous invite à rejoindre son compte Praedium ${roleTxt}.` : `<strong>${escapeHtml(ownerName)}</strong> invited you to join their Praedium account ${roleTxt}.`),
+          mail.button(fr ? 'Accepter l’invitation' : 'Accept the invitation', inviteLink(row.invite_token)),
+          mail.note(fr ? 'Ce lien est personnel. Il expire dans 14 jours.' : 'This link is personal. It expires in 14 days.'),
+        ],
+      }));
   }
 
   app.get('/api/team', requireAuth, async (req, res) => {

@@ -7,6 +7,7 @@
 // about children, origin, health or similar. Ability to pay is checked with
 // references (current landlord) and, in person, last year's rent receipts.
 // No credit check here.
+const mail = require('../lib/emailLayout');
 const crypto = require('crypto');
 
 const STATUSES = ['draft', 'published', 'closed'];
@@ -330,10 +331,17 @@ module.exports = function registerListings(app, ctx) {
       // Confirmation to the applicant, notice to the landlord. Best effort.
       try {
         const subject = lang === 'fr' ? `Demande reçue : ${l.title}` : `Application received: ${l.title}`;
-        const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${lang === 'fr' ? 'Bonjour' : 'Hi'} ${escapeHtml(fullName.split(' ')[0])},</p>
-<p>${lang === 'fr' ? `Votre demande pour <strong>${escapeHtml(l.title)}</strong> a bien été transmise au propriétaire. Il communiquera avec vous s’il souhaite poursuivre.` : `Your application for <strong>${escapeHtml(l.title)}</strong> was sent to the landlord. They’ll contact you if they’d like to go further.`}</p>
-<p style="font-size:12.5px;color:#6b6257">${lang === 'fr' ? 'Vos renseignements sont transmis uniquement à ce propriétaire pour évaluer votre demande.' : 'Your information is shared only with this landlord to review your application.'}</p></div>`;
+        const html = mail.renderEmail({
+          lang: lang === 'fr' ? 'fr' : 'en',
+          eyebrow: lang === 'fr' ? 'Demande envoyée' : 'Application sent',
+          title: lang === 'fr' ? 'Votre demande a été envoyée' : 'Your application was sent',
+          blocks: [
+            mail.greeting(lang === 'fr' ? 'fr' : 'en', fullName.split(' ')[0]),
+            mail.p(lang === 'fr' ? `Votre demande pour <strong>${escapeHtml(l.title)}</strong> a bien été transmise au propriétaire. Il communiquera avec vous s’il souhaite poursuivre.` : `Your application for <strong>${escapeHtml(l.title)}</strong> was sent to the landlord. They’ll contact you if they’d like to go further.`),
+            mail.note(lang === 'fr' ? 'Vos renseignements sont transmis uniquement à ce propriétaire pour évaluer votre demande.' : 'Your information is shared only with this landlord to review your application.'),
+          ],
+          footer: lang === 'fr' ? 'Envoyé avec Praedium au nom du propriétaire.' : 'Sent with Praedium on behalf of the landlord.',
+        });
         await sendEmail(email, subject, html);
       } catch (e) { console.error('Applicant confirmation failed:', e.message); }
       try {
@@ -341,9 +349,15 @@ module.exports = function registerListings(app, ctx) {
         if (owner && owner.email) {
           const fr = owner.preferred_language === 'fr';
           const subject = fr ? `Nouvelle demande de location : ${fullName}` : `New rental application: ${fullName}`;
-          const html = `<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;color:#1e1912;font-size:15px;line-height:1.55">
-<p>${fr ? `<strong>${escapeHtml(fullName)}</strong> a fait une demande pour <strong>${escapeHtml(l.title)}</strong>.` : `<strong>${escapeHtml(fullName)}</strong> applied for <strong>${escapeHtml(l.title)}</strong>.`}</p>
-<p><a href="https://app.praedium.pro/listings?listing=${l.id}" style="display:inline-block;background:#9c6b1d;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600">${fr ? 'Voir la demande' : 'View the application'}</a></p></div>`;
+          const html = mail.renderEmail({
+            lang: fr ? 'fr' : 'en',
+            eyebrow: fr ? 'Nouvelle demande' : 'New application',
+            title: fr ? `${fullName} veut louer votre logement` : `${fullName} wants to rent your place`,
+            blocks: [
+              mail.p(fr ? `<strong>${escapeHtml(fullName)}</strong> a fait une demande pour <strong>${escapeHtml(l.title)}</strong>.` : `<strong>${escapeHtml(fullName)}</strong> applied for <strong>${escapeHtml(l.title)}</strong>.`),
+              mail.button(fr ? 'Voir la demande' : 'View the application', `https://app.praedium.pro/listings?listing=${l.id}`),
+            ],
+          });
           await sendEmail(owner.email, subject, html);
         }
       } catch (e) { console.error('Landlord application notice failed:', e.message); }
