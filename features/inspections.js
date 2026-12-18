@@ -10,6 +10,16 @@ const TYPES = ['move_in', 'move_out'];
 const clip = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
 
+// Compares two JSON values regardless of key order (Postgres jsonb reorders keys).
+function stableJson(v) {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+  return JSON.stringify(v === undefined ? null : v);
+}
+function sameJson(a, b) {
+  return stableJson(a) === stableJson(b);
+}
+
 module.exports = function registerInspections(app, ctx) {
   const {
     supabase, requireAuth, requireActiveBilling, requireTenantAuth, uploadImage, DOCUMENTS_BUCKET,
@@ -172,10 +182,13 @@ module.exports = function registerInspections(app, ctx) {
     if (isLocked(insp)) return res.status(409).json({ error: 'This report is signed by both parties and can no longer be changed.' });
     const b = req.body || {};
     const updates = { updated_at: new Date() };
+    let unchangedRooms = false;
     if (b.rooms !== undefined) {
       // Keep only photo paths that belong to this inspection.
       const prefix = `${req.user.id}/inspections/${insp.id}/`;
-      updates.rooms = cleanRooms(b.rooms).map((r) => ({ ...r, items: r.items.map((it) => ({ ...it, photos: it.photos.filter((p) => p.startsWith(prefix)) })) }));
+      const norm = (rooms) => cleanRooms(rooms).map((r) => ({ ...r, items: r.items.map((it) => ({ ...it, photos: it.photos.filter((p) => p.startsWith(prefix)) })) }));
+      updates.rooms = norm(b.rooms);
+      unchangedRooms = sameJson(updates.rooms, norm(insp.rooms || []));
     }
     if (b.inspection_date !== undefined && isDate(b.inspection_date)) updates.inspection_date = b.inspection_date;
     if (b.unit_label !== undefined) updates.unit_label = clip(b.unit_label, 40) || null;
@@ -184,7 +197,9 @@ module.exports = function registerInspections(app, ctx) {
     if (b.meter_readings !== undefined) updates.meter_readings = clip(b.meter_readings, 500) || null;
     if (b.general_notes !== undefined) updates.general_notes = clip(b.general_notes, 3000) || null;
     // Content changed after someone signed: the signatures no longer match it.
-    if (updates.rooms && (insp.landlord_signed_at || insp.tenant_signed_at)) {
+    // Only a real change counts: saving the same content again (e.g. before
+    // the second person signs) must not erase the first signature.
+    if (updates.rooms && (insp.landlord_signed_at || insp.tenant_signed_at) && !unchangedRooms) {
       Object.assign(updates, { landlord_signature: null, landlord_signed_at: null, tenant_signature: null, tenant_signed_at: null, status: 'draft' });
     }
     const { data, error } = await supabase.from('inspections').update(updates).eq('id', insp.id).select('*').single();

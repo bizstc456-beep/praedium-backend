@@ -55,9 +55,9 @@ module.exports = function registerListings(app, ctx) {
     }
     if (b.available_date !== undefined) out.available_date = isDate(b.available_date) ? b.available_date : null;
     if (b.rooms !== undefined) out.rooms = clip(b.rooms, 10) || null;
-    if (b.bedrooms !== undefined) out.bedrooms = Number.isFinite(Number(b.bedrooms)) && b.bedrooms !== '' ? Math.max(0, Math.min(20, Math.round(Number(b.bedrooms)))) : null;
-    if (b.bathrooms !== undefined) out.bathrooms = Number.isFinite(Number(b.bathrooms)) && b.bathrooms !== '' ? Math.max(0, Math.min(10, Number(b.bathrooms))) : null;
-    if (b.size_sqft !== undefined) out.size_sqft = Number.isFinite(Number(b.size_sqft)) && b.size_sqft !== '' ? Math.max(0, Math.round(Number(b.size_sqft))) : null;
+    if (b.bedrooms !== undefined) out.bedrooms = b.bedrooms !== null && b.bedrooms !== '' && Number.isFinite(Number(b.bedrooms)) ? Math.max(0, Math.min(20, Math.round(Number(b.bedrooms)))) : null;
+    if (b.bathrooms !== undefined) out.bathrooms = b.bathrooms !== null && b.bathrooms !== '' && Number.isFinite(Number(b.bathrooms)) ? Math.max(0, Math.min(10, Number(b.bathrooms))) : null;
+    if (b.size_sqft !== undefined) out.size_sqft = b.size_sqft !== null && b.size_sqft !== '' && Number.isFinite(Number(b.size_sqft)) ? Math.max(0, Math.round(Number(b.size_sqft))) : null;
     if (b.included !== undefined) out.included = Array.isArray(b.included) ? b.included.filter((x) => INCLUDED.includes(x)) : [];
     if (b.pets !== undefined) out.pets = ['yes', 'no', 'discuss'].includes(b.pets) ? b.pets : 'discuss';
     if (b.smoking_allowed !== undefined) out.smoking_allowed = !!b.smoking_allowed;

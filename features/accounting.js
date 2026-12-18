@@ -42,7 +42,7 @@ function ledger(p, lang = 'en') {
       date: String(x.payment_date).slice(0, 10), type: 'income', amount: Number(x.amount) || 0,
       property: propAddr[t.property_id] || '', unit: t.unit_label || '', party: t.name || '',
       category: fr ? 'Loyers' : 'Rent', t776: '8141',
-      description: `${fr ? 'Loyer' : 'Rent'} — ${t.name || ''}${t.unit_label ? ` (${fr ? 'logement' : 'unit'} ${t.unit_label})` : ''}`,
+      description: `${fr ? 'Loyer' : 'Rent'} — ${t.name || ''}${t.unit_label ? ` (${/^(unit|logement|apt|app|suite|#)/i.test(String(t.unit_label).trim()) ? t.unit_label : `${fr ? 'logement' : 'unit'} ${t.unit_label}`})` : ''}`,
       method: x.payment_method || '', reference: `PAY-${String(x.id).slice(0, 8)}`,
     });
   });
